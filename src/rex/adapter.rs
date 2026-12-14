@@ -266,7 +266,9 @@ fn appended_text<'a>(before: &str, current: &'a str) -> &'a str {
             return &current[n..];
         }
     }
-    current
+    // A rewritten screen is not output. Treating the replacement as appended
+    // text can invent a marker across the join that the program never printed.
+    ""
 }
 
 /// Stock hc's terminal-name rules, plus the decimal `rNN` ids this bridge hands out.
@@ -3173,6 +3175,11 @@ mod tests {
         assert!(!found);
         let (found, _) = output_match(&tail, "def", "cdef");
         assert!(found);
+    }
+
+    #[test]
+    fn redrawn_output_is_not_treated_as_appended() {
+        assert_eq!(appended_text("old prompt$", "rewritten prompt$"), "");
     }
 
     #[test]
