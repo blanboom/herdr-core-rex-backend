@@ -614,7 +614,7 @@ impl Inner {
             let new = terminal_address(next_pending);
             saved.aliases.remove(&old);
             saved.aliases.insert(new.clone(), rex.clone());
-            saved.legacy_aliases.insert(old, rex);
+            saved.legacy_aliases.insert(old.clone(), rex);
             if let Some(meta) = saved.terminal_meta.remove(&old) {
                 saved.terminal_meta.insert(new, meta);
             }
