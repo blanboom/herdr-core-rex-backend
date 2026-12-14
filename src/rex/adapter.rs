@@ -426,6 +426,8 @@ struct State {
     /// The session each block is in.
     sessions: HashMap<String, String>,
     pending: BTreeMap<String, PendingRun>,
+    /// Pending terminals killed while Rex was already creating their block.
+    cancelling: HashSet<String>,
     placeholders: Vec<String>,
     /// The event stream to Herdr, shared by every server.
     hub: Arc<Mutex<Hub>>,
@@ -1622,14 +1624,26 @@ impl Inner {
             .as_str()
             .ok_or_else(|| anyhow!("session.new_block returned no id"))?
             .to_owned();
-        self.bound(&session, address, &block);
+        if !self.bound(&session, address, &block) {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        }
         Ok((session, block))
     }
 
-    /// Rex made `block` for the terminal Herdr calls `address`.
-    fn bound(&self, session: &str, address: &str, block: &str) {
+    /// Rex made `block` for the terminal Herdr calls `address`. False when it
+    /// was killed while creation was already underway; the orphan is closed.
+    fn bound(&self, session: &str, address: &str, block: &str) -> bool {
         {
             let mut s = self.lock();
+            if s.cancelling.remove(address) {
+                drop(s);
+                let _ = self.call(
+                    "block.close",
+                    json!({ "session_id": session, "block_id": block }),
+                );
+                self.placed.notify_all();
+                return false;
+            }
             s.aliases.bind(address, block);
             s.sessions.insert(block.to_owned(), session.to_owned());
             // Its block_created may have come first and announced it by its id.
@@ -1655,6 +1669,7 @@ impl Inner {
         }
         self.placed.notify_all();
         self.learn(session, block);
+        true
     }
 
     fn run(self: &Arc<Self>, p: &Value) -> Result<Value> {
@@ -1877,6 +1892,7 @@ impl Inner {
             if let Some(key) = Self::terminal_key(&s, address)
                 && s.pending.remove(&key).is_some()
             {
+                s.cancelling.insert(key.clone());
                 let terminal = s
                     .terminals
                     .remove(&key)
@@ -2421,7 +2437,9 @@ impl Inner {
             .collect();
         for (address, block) in addresses.iter().zip(ids) {
             match address {
-                Some(address) => self.bound(session, address, block),
+                Some(address) => {
+                    self.bound(session, address, block);
+                }
                 None => self.lock().placeholders.push(block.to_owned()),
             }
         }
