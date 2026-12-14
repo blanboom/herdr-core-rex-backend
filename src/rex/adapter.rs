@@ -1900,8 +1900,7 @@ impl Inner {
             if pending {
                 s.cancelling.insert(key.clone());
                 s.terminals.remove(&key);
-                let terminal = public["address"].as_str().unwrap_or(address).to_owned();
-                Self::emit_terminal(&mut s, "removed", &terminal, json!({}));
+                Self::emit_terminal(&mut s, "removed", &key, json!({}));
                 self.save(&s);
                 (public, true, None)
             } else if public["state"] != "live" {
