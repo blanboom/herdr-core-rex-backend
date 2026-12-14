@@ -125,6 +125,14 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(status["endpoint"], endpoint)
                 bridge_pid = status["pid"]
 
+                native_out = subprocess.run(
+                    ["rex", "--autostart=false", "-S", endpoint, "new", "native", "--json", "--", "bash"],
+                    env=env, capture_output=True, timeout=10)
+                self.assertEqual(native_out.returncode, 0, native_out.stderr.decode())
+                native_block = json.loads(native_out.stdout)["initial_windows"][0]["block_ids"][0]
+                native_listed = eventually(lambda: next((t for t in hc_json("ls")["terminals"] if t["address"] == native_block), None))
+                self.assertEqual(native_listed["state"], "live")
+
                 ran = hc_json("run", "--name", "echo-ok", "--", "echo", "smoke-output")
                 self.assertEqual(ran["output"], "smoke-output")
                 self.assertEqual(ran["wait"]["exit_code"], 0)
@@ -206,6 +214,13 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("automatic_input", framed.hello["features"])
                 self.assertIn("hello", framed.hello["methods"])
                 self.assertIn("terminal.attach", framed.hello["methods"])
+                document = framed.call("doc.get")["value"]
+                self.assertTrue(any(
+                    pane.get("content", {}).get("terminal") == native_block
+                    for space in document["spaces"]
+                    for tab in space["tabs"]
+                    for pane in tab["root"].get("children", [])
+                ), document)
                 listed = framed.call("terminal.list")
                 self.assertTrue(any(t["name"] == "interactive" for t in listed["terminals"]))
                 subscribed = framed.call("events.subscribe", {"terminal": "interactive"})
