@@ -155,6 +155,10 @@ class SmokeTest(unittest.TestCase):
                 env_run = hc_json("run", "--name", "env-ok", 'printf "%s|%s" "$HC_TERMINAL_ID" "$TERM"')
                 self.assertRegex(env_run["output"], r"^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*\|xterm-256color$")
                 self.assertEqual(env_run["output"].split("|", 1)[0], env_run["address"])
+                for key in ["pid", "exit_code", "signal", "reason", "finished_ms", "notify", "die_with_parent", "rm", "parent", "template", "status_ms", "identity"]:
+                    self.assertIn(key, env_run)
+                cwd_run = hc_json("run", "--name", "cwd-ok", "pwd")
+                self.assertEqual(cwd_run["output"].strip(), os.getcwd())
 
                 failed = hc("run", "--name", "failed", "printf x; exit 7", check=False)
                 self.assertEqual(failed.returncode, 7)
