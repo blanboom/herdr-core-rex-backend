@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -1000,6 +1002,79 @@ impl Drop for RawMode {
     }
 }
 
+fn write_frame_shared(
+    stream: &Arc<Mutex<ipc::Stream>>,
+    channel: u32,
+    kind: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let mut out = stream.lock().unwrap_or_else(|e| e.into_inner());
+    write_frame(&mut *out, channel, kind, payload)
+}
+
+/// Default ctrl+\, in the keyboard encodings stock hc recognizes.
+fn find_detach(input: &[u8]) -> Option<usize> {
+    let ctrl_only = |mods: &str| {
+        mods.parse::<u32>()
+            .is_ok_and(|m| m >= 1 && (m - 1) & !(64 | 128) == 4)
+    };
+    (0..input.len()).find(|&i| {
+        if input[i] == 0x1c {
+            return true;
+        }
+        let Some(rest) = input[i..].strip_prefix(b"[") else {
+            return false;
+        };
+        let Some(end) = rest.iter().position(|b| (0x40..=0x7e).contains(b)) else {
+            return false;
+        };
+        let Ok(params) = std::str::from_utf8(&rest[..end]) else {
+            return false;
+        };
+        let fields: Vec<&str> = params.split(';').collect();
+        match (rest[end], fields.as_slice()) {
+            (b'u', [key, mods, ..]) => {
+                let (mods, event) = mods.split_once(':').unwrap_or((mods, "1"));
+                key.split(':').next() == Some("92") && ctrl_only(mods) && event != "3"
+            }
+            (b'~', ["27", mods, key]) => *key == "92" && ctrl_only(mods),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(unix)]
+fn window_size() -> (u16, u16) {
+    unsafe {
+        let mut size = std::mem::zeroed::<libc::winsize>();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) == 0
+            && size.ws_col > 0
+            && size.ws_row > 0
+        {
+            return (size.ws_col, size.ws_row);
+        }
+    }
+    (80, 24)
+}
+
+#[cfg(windows)]
+fn window_size() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let mut info = std::mem::zeroed::<CONSOLE_SCREEN_BUFFER_INFO>();
+        if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) != 0 {
+            let cols = info.srWindow.Right - info.srWindow.Left + 1;
+            let rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+            if cols > 0 && rows > 0 {
+                return (cols as u16, rows as u16);
+            }
+        }
+    }
+    (80, 24)
+}
+
 fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
     // Attach is framed: the shell first negotiates, then channel zero carries
     // JSON-RPC and the terminal channel carries raw bytes.
@@ -1017,15 +1092,17 @@ fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
     if hello.get("error").is_some() {
         bail!("hello failed: {line}");
     }
+    let (cols, rows) = window_size();
     let params = json!({
         "terminal": terminal,
         "observe": observe,
         "history": history,
-        "cols": 80,
-        "rows": 24,
+        "cols": cols,
+        "rows": rows,
     });
     let request = json!({"jsonrpc":"2.0","id":1,"method":"terminal.attach","params":params});
-    write_frame(&mut stream, 0, 0, request.to_string().as_bytes())?;
+    let writer = Arc::new(Mutex::new(stream));
+    write_frame_shared(&writer, 0, 0, request.to_string().as_bytes())?;
     let mut channel = None;
     while channel.is_none() {
         let Some((ch, kind, payload)) = herdr_rex_bridge::wire::read_frame(&mut reader)? else {
@@ -1041,16 +1118,49 @@ fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
     }
     let channel = channel.unwrap();
     let _raw = if observe { None } else { RawMode::enter()? };
+    let done = Arc::new(AtomicBool::new(false));
+    let detached = Arc::new(AtomicBool::new(false));
     if !observe {
-        let mut input = stream.try_clone()?;
+        let input_writer = writer.clone();
+        let input_detached = detached.clone();
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 8192];
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) if write_frame(&mut input, channel, 0, &buf[..n]).is_err() => break,
-                    Ok(_) => {}
+                    Ok(n) => {
+                        let input = &buf[..n];
+                        let detach = find_detach(input);
+                        let end = detach.unwrap_or(input.len());
+                        if end > 0
+                            && write_frame_shared(&input_writer, channel, 0, &input[..end]).is_err()
+                        {
+                            break;
+                        }
+                        if detach.is_some() {
+                            input_detached.store(true, Ordering::Relaxed);
+                            let _ = write_frame_shared(&input_writer, channel, 2, &[]);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let resize_writer = writer.clone();
+        let resize_done = done.clone();
+        std::thread::spawn(move || {
+            let mut size = (cols, rows);
+            while !resize_done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                let now = window_size();
+                if now != size {
+                    size = now;
+                    let mut payload = now.0.to_le_bytes().to_vec();
+                    payload.extend(now.1.to_le_bytes());
+                    if write_frame_shared(&resize_writer, channel, 3, &payload).is_err() {
+                        break;
+                    }
                 }
             }
         });
@@ -1064,16 +1174,17 @@ fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
             0 => {
                 stdout.write_all(&payload)?;
                 stdout.flush()?;
-                write_frame(
-                    &mut stream,
-                    channel,
-                    1,
-                    &(payload.len() as u32).to_le_bytes(),
-                )?;
+                write_frame_shared(&writer, channel, 1, &(payload.len() as u32).to_le_bytes())?;
             }
             2 => break,
             _ => {}
         }
+    }
+    done.store(true, Ordering::Relaxed);
+    drop(stdout);
+    drop(_raw);
+    if detached.load(Ordering::Relaxed) {
+        println!("[detached from {terminal}]");
     }
     Ok(())
 }
@@ -1096,6 +1207,34 @@ fn main() {
                 eprintln!("error: {error:#}");
             }
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_detach;
+
+    #[test]
+    fn detach_chord_is_found_in_keyboard_encodings() {
+        for input in [
+            &b"ab\x1c"[..],
+            b"ab\x1b[92;5u",
+            b"ab\x1b[92;5:1u",
+            b"ab\x1b[92;69u",
+            b"ab\x1b[92;133:2u",
+            b"ab\x1b[27;5;92~",
+        ] {
+            assert_eq!(find_detach(input), Some(2), "{input:?}");
+        }
+        for input in [
+            &b"\x1b[92;5:3u"[..],
+            b"\x1b[92;7u",
+            b"\x1b[93;5u",
+            b"\x1b[92u",
+            b"\\",
+        ] {
+            assert_eq!(find_detach(input), None, "{input:?}");
         }
     }
 }
