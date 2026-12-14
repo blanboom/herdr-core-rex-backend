@@ -426,8 +426,10 @@ struct State {
     /// The session each block is in.
     sessions: HashMap<String, String>,
     pending: BTreeMap<String, PendingRun>,
-    /// Pending terminals killed while Rex was already creating their block.
-    cancelling: HashSet<String>,
+    /// Pending terminals killed while Rex may already be creating their block.
+    /// Kept for longer than Rex's bounded creation call: another waiting caller
+    /// cannot know whether the create is still in flight and must not clear one.
+    cancelling: BTreeMap<String, Instant>,
     placeholders: Vec<String>,
     /// The event stream to Herdr, shared by every server.
     hub: Arc<Mutex<Hub>>,
@@ -1571,7 +1573,6 @@ impl Inner {
                 return Ok((session, block));
             }
             if !s.pending.contains_key(address) {
-                s.cancelling.remove(address);
                 return Err(rpc("not_found", format!("no terminal {address}")));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1658,7 +1659,7 @@ impl Inner {
     fn bound(&self, session: &str, address: &str, block: &str) -> bool {
         {
             let mut s = self.lock();
-            if s.cancelling.remove(address) {
+            if s.cancelling.remove(address).is_some() {
                 drop(s);
                 let _ = self.call(
                     "block.close",
@@ -1900,7 +1901,6 @@ impl Inner {
 
     fn spawn_failed(&self, address: &str) {
         let mut s = self.lock();
-        s.cancelling.remove(address);
         if s.pending.remove(address).is_none() {
             return;
         }
@@ -1922,7 +1922,9 @@ impl Inner {
             let public = Self::shown(&s, record);
             let pending = s.pending.remove(&key).is_some();
             if pending {
-                s.cancelling.insert(key.clone());
+                s.cancelling
+                    .retain(|_, since| since.elapsed() < Duration::from_secs(30));
+                s.cancelling.insert(key.clone(), Instant::now());
                 s.terminals.remove(&key);
                 Self::emit_terminal(&mut s, "removed", &key, json!({}));
                 self.save(&s);
