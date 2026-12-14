@@ -151,11 +151,14 @@ impl Connection {
                         self.reply(id, Ok(snapshot))?;
                         self.stream(ch, rx, gate, false);
                     } else {
+                        // Registering the channel lets connection shutdown drop this
+                        // subscription even while it has no output to wake its writer.
+                        self.channel(ch);
                         if let Some(object) = snapshot.as_object_mut() {
                             object.remove("channel");
                         }
                         self.reply(id, Ok(snapshot))?;
-                        self.plain_stream(rx);
+                        self.plain_stream(rx, ch);
                     }
                     Ok(())
                 }
@@ -210,7 +213,7 @@ impl Connection {
     }
     /// Plain-mode events are ordinary JSON lines on the same connection,
     /// exactly as stock hc's `events` command expects them.
-    fn plain_stream(self: &Arc<Self>, rx: async_channel::Receiver<Stream>) {
+    fn plain_stream(self: &Arc<Self>, rx: async_channel::Receiver<Stream>, ch: u32) {
         let this = self.clone();
         std::thread::spawn(move || {
             while let Ok(Stream::Data(bytes)) = rx.recv_blocking() {
@@ -222,6 +225,7 @@ impl Connection {
                     break;
                 }
             }
+            this.core.link.detach(ch);
         });
     }
 
@@ -276,9 +280,7 @@ impl Connection {
             }
             gate.close();
             this.channels.lock().unwrap().remove(&ch);
-            if terminal {
-                this.core.link.detach(ch);
-            }
+            this.core.link.detach(ch);
         });
     }
     fn control(&self, ch: u32, kind: u8, p: &[u8]) -> Result<()> {
