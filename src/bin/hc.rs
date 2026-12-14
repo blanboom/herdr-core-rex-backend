@@ -497,6 +497,27 @@ fn ensure_terminal(terminal: &str) -> Result<&str> {
     }
 }
 
+fn here() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .map(|path| path.display().to_string())
+}
+
+fn from_here(cwd: &Option<String>) -> Option<String> {
+    match (cwd, here()) {
+        (Some(cwd), Some(here)) => {
+            Some(std::path::Path::new(&here).join(cwd).display().to_string())
+        }
+        (cwd, here) => cwd.clone().or(here),
+    }
+}
+
+fn terminal_caller() -> Option<String> {
+    std::env::var("HC_TERMINAL_ID")
+        .ok()
+        .filter(|caller| !caller.is_empty())
+}
+
 fn run_command(cli: &Cli) -> Result<i32> {
     let Some(cmd) = &cli.cmd else {
         println!("hc, backed by Rex. Use --help.");
@@ -522,10 +543,17 @@ fn run_command(cli: &Cli) -> Result<i32> {
     match cmd {
         Cmd::ServeRex => unreachable!(),
         Cmd::Run(args) => {
+            let cwd = if args.on.is_none() {
+                from_here(&args.cwd)
+            } else {
+                args.cwd.clone()
+            };
+            let caller = terminal_caller();
             let mut params = json!({
                 "argv": args.argv,
                 "wait": !args.bg,
-                "cwd": args.cwd,
+                "cwd": cwd,
+                "caller": caller,
                 "on": args.on,
                 "name": args.name,
                 "labels": labels(&args.labels),
