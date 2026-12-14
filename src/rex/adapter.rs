@@ -749,7 +749,13 @@ impl Inner {
         }
         s.doc = doc;
         s.version += 1;
-        Self::emit(s, json!({ "method": "event", "params": { "type": "doc" } }));
+        Self::emit(
+            s,
+            json!({ "method": "event", "params": {
+                "type": "doc",
+                "data": { "name": "herdr-app", "version": s.version },
+            } }),
+        );
     }
 
     fn emit(s: &State, mut line: Value) {
