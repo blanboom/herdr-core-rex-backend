@@ -665,9 +665,13 @@ pub(crate) fn write_ssh_file(
 ) -> Result<String> {
     crate::rex::put::check_remote_parts(terminal, filename)?;
     let (destination, port, _) = ssh_parts(origin)?;
-    let posix = format!(
+    let script = format!(
         "dir=\"$HOME/.local/state/herdr-rex-bridge/files/{terminal}\"; umask 077; mkdir -p \"$dir\" || exit 1; set -C; cat > \"$dir/{filename}\" && printf '%s\\n' \"$dir/{filename}\""
     );
+    // OpenSSH uses the account's login shell for the remote command. POSIX
+    // syntax is not valid in Fish and other non-POSIX login shells, so run the
+    // upload script explicitly in sh; Windows falls back to PowerShell below.
+    let posix = format!("sh -c {}", shell_quote(&script));
     if let Some(path) = ssh_file_command(&destination, port, &posix, bytes)? {
         return Ok(path);
     }
