@@ -24,24 +24,47 @@ pub fn rex_candidates() -> Vec<PathBuf> {
     out
 }
 
-pub fn endpoint_reachable(endpoint: &Endpoint) -> bool {
+fn probe_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
     if let Some(path) = endpoint.origin.strip_prefix("unix://") {
-        let _ = &path;
         #[cfg(unix)]
-        return ipc::connect(std::path::Path::new(path)).is_ok();
+        return ipc::connect(std::path::Path::new(path)).map(drop);
         #[cfg(not(unix))]
-        return false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix sockets are not supported here",
+        ));
     }
-    if let Some(rest) = endpoint.origin.strip_prefix("npipe://") {
-        let _ = &rest;
+    if endpoint.origin.strip_prefix("npipe://").is_some() {
         #[cfg(windows)]
-        return ipc::connect(std::path::Path::new(&rest.replace('/', "\\"))).is_ok();
+        return ipc::connect(std::path::Path::new(
+            &endpoint
+                .origin
+                .strip_prefix("npipe://")
+                .expect("checked")
+                .replace('/', "\\"),
+        ))
+        .map(drop);
         #[cfg(not(windows))]
-        return false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows named pipes are not supported here",
+        ));
     }
-    true
+    Ok(())
 }
 
+fn waitable_probe_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::NotConnected
+    )
+}
 fn waitable_connect_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -59,30 +82,40 @@ fn waitable_connect_error(error: &anyhow::Error) -> bool {
     })
 }
 
+fn missing_ssh(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("cannot run ssh"))
+}
+
 fn connect_when_rex_is_up(
     endpoint: Endpoint,
     state: PathBuf,
 ) -> Result<std::sync::Arc<crate::hc::Core>> {
     let mut reported = false;
     loop {
-        if (endpoint.origin.starts_with("unix://") || endpoint.origin.starts_with("npipe://"))
-            && !endpoint_reachable(&endpoint)
-        {
-            if !reported {
-                eprintln!(
-                    "herdr-rex-bridge: waiting for Rex at {} (not starting it)",
-                    endpoint.origin
-                );
-                reported = true;
+        if endpoint.origin.starts_with("unix://") || endpoint.origin.starts_with("npipe://") {
+            match probe_endpoint(&endpoint) {
+                Ok(()) => {}
+                Err(error) if waitable_probe_error(&error) => {
+                    if !reported {
+                        eprintln!(
+                            "herdr-rex-bridge: waiting for Rex at {} (not starting it)",
+                            endpoint.origin
+                        );
+                        reported = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).context(format!("cannot probe Rex at {}", endpoint.origin));
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            continue;
         }
         return match adapter::connect_to(endpoint.clone(), state.clone()) {
             Ok(core) => Ok(core),
-            Err(error)
-                if endpoint.origin.starts_with("ssh://") || waitable_connect_error(&error) =>
-            {
+            Err(error) if waitable_connect_error(&error) && !missing_ssh(&error) => {
                 if !reported {
                     eprintln!(
                         "herdr-rex-bridge: waiting for Rex at {} (not starting it)",
