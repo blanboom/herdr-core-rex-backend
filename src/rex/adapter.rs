@@ -3168,10 +3168,9 @@ impl Link for RexLink {
                 };
                 let wanted = params["labels"].as_object().cloned().unwrap_or_default();
                 let matches = |record: &Value| {
-                    wanted.iter().all(|(key, value)| {
-                        value.as_str().unwrap_or_default().is_empty()
-                            || record["labels"][key] == *value
-                    })
+                    wanted
+                        .iter()
+                        .all(|(key, value)| record["labels"][key] == *value)
                 };
                 let terminals: Vec<Value> = servers
                     .iter()
