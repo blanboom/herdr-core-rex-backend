@@ -210,6 +210,16 @@ class SmokeTest(unittest.TestCase):
                 self.assertNotEqual(invalid.returncode, 0)
                 self.assertIn("invalid_params", (invalid.stdout + invalid.stderr).decode())
 
+                pending = hc_json("run", "--bg", "--name", "pending-x", "bash")
+                hc_json("label", "pending-x", "pending.edit=yes")
+                labelled = hc_json("get", "pending-x")
+                self.assertEqual(labelled["labels"]["pending.edit"], "yes")
+                hc("kill", "pending-x")
+                missing = hc("get", "pending-x", check=False)
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("not_found", (missing.stdout + missing.stderr).decode())
+                self.assertEqual(pending["name"], "pending-x")
+
                 remote_endpoint = f"unix://{root}/rex2-run/server.sock"
                 remote_env = dict(env,
                                   XDG_STATE_HOME=str(root / "state2"),

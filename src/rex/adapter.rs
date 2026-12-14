@@ -919,7 +919,7 @@ impl Inner {
         if let Some(record) = data.get_mut("record") {
             *record = Self::shown(s, record.take());
         }
-        let key = Self::block_of(s, address).unwrap_or_else(|| address.to_owned());
+        let key = Self::terminal_key(s, address).unwrap_or_else(|| address.to_owned());
         let record = s.terminals.get(&key).cloned().map(|r| Self::shown(s, r));
         let canonical = s
             .terminals
@@ -1001,10 +1001,8 @@ impl Inner {
 
     /// The block behind an address Herdr uses, once Rex has made it.
     fn block_of(s: &State, address: &str) -> Option<String> {
-        if s.pending.contains_key(address) {
-            return None;
-        }
-        Self::terminal_key(s, address)
+        let key = Self::terminal_key(s, address)?;
+        (!s.pending.contains_key(&key)).then_some(key)
     }
 
     const RECORD_META_KEYS: &[&str] = &[
@@ -1637,7 +1635,13 @@ impl Inner {
                 .remove(address)
                 .unwrap_or_else(|| Self::fresh_record(address, &Value::Null, Map::new(), &[], ""));
             if let Some(run) = s.pending.remove(address) {
-                record["labels"] = Value::Object(run.labels);
+                let mut merged = run.labels;
+                if let Some(edited) = record["labels"].as_object() {
+                    for (key, value) in edited {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+                record["labels"] = Value::Object(merged);
             }
             s.terminals.insert(block.to_owned(), record);
             Self::retab(&mut s);
@@ -1796,10 +1800,18 @@ impl Inner {
         std::thread::spawn(move || {
             if let Err(e) = worker.materialize(&worker_address) {
                 tracing::debug!("background terminal {worker_address}: {e:#}");
+                worker.spawn_failed(&worker_address);
             }
         });
         if p["wait"] == true {
-            self.materialize_after(&address, Duration::ZERO)?;
+            if let Err(error) = self.materialize_after(&address, Duration::ZERO) {
+                let mut s = self.lock();
+                s.pending.remove(&address);
+                if s.terminals.remove(&address).is_some() {
+                    Self::emit_terminal(&mut s, "removed", &address, json!({}));
+                }
+                return Err(error);
+            }
             let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
             let wait = self.wait_for(&address, None, None, timeout)?;
             let mut out = self.record(&address)?;
@@ -1816,7 +1828,7 @@ impl Inner {
 
     fn record(&self, address: &str) -> Result<Value> {
         let s = self.lock();
-        let key = Self::block_of(&s, address).unwrap_or_else(|| address.to_owned());
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
         s.terminals
             .get(&key)
             .cloned()
@@ -1834,12 +1846,29 @@ impl Inner {
             .collect()
     }
 
+    fn spawn_failed(&self, address: &str) {
+        let mut s = self.lock();
+        if s.pending.remove(address).is_none() {
+            return;
+        }
+        if s.terminals.remove(address).is_some() {
+            Self::emit_terminal(&mut s, "removed", address, json!({}));
+            self.save(&s);
+        }
+    }
+
     fn kill(&self, address: &str) -> Result<Value> {
         let found = {
             let mut s = self.lock();
-            if s.pending.remove(address).is_some() {
-                s.terminals.remove(address);
-                Self::emit_terminal(&mut s, "removed", address, json!({}));
+            if let Some(key) = Self::terminal_key(&s, address)
+                && s.pending.remove(&key).is_some()
+            {
+                let terminal = s
+                    .terminals
+                    .remove(&key)
+                    .and_then(|record| record["address"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| address.to_owned());
+                Self::emit_terminal(&mut s, "removed", &terminal, json!({}));
                 return Ok(json!({}));
             }
             Self::block_of(&s, address)
@@ -1858,7 +1887,7 @@ impl Inner {
     fn label(&self, p: &Value) -> Result<Value> {
         let address = p["terminal"].as_str().unwrap_or_default();
         let mut s = self.lock();
-        let key = Self::block_of(&s, address).unwrap_or_else(|| address.to_owned());
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
         let Some(t) = s.terminals.get_mut(&key) else {
             return Err(rpc("not_found", format!("no terminal {address}")));
         };
@@ -1925,7 +1954,7 @@ impl Inner {
     fn rm(&self, p: &Value) -> Result<Value> {
         let address = p["terminal"].as_str().unwrap_or_default();
         let mut s = self.lock();
-        let key = Self::block_of(&s, address).unwrap_or_else(|| address.to_owned());
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
         let Some(record) = s.terminals.get(&key) else {
             return Err(rpc("not_found", format!("no terminal {address}")));
         };
