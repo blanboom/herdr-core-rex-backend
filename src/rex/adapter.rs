@@ -206,6 +206,10 @@ fn output_match(tail: &str, fragment: &str, want: &str) -> (bool, String) {
     (found, next)
 }
 
+fn local_terminal(address: &str) -> &str {
+    address.rsplit('/').next().unwrap_or(address)
+}
+
 fn appended_text<'a>(before: &str, current: &'a str) -> &'a str {
     if let Some(stripped) = current.strip_prefix(before) {
         return stripped;
@@ -1530,7 +1534,7 @@ impl Inner {
         let mut record =
             Self::fresh_record(&address, &record_name, labels.clone(), &effective_argv, cwd);
         if p["no_parent"] != true {
-            let local = |address: &str| address.rsplit('/').next().unwrap_or(address);
+            let local = local_terminal;
             let parent = p["parent"]
                 .as_str()
                 .filter(|parent| !parent.is_empty())
@@ -1538,8 +1542,8 @@ impl Inner {
                 .or_else(|| p["caller"].as_str().map(local));
             if let Some(parent) = parent
                 && let Some(key) = Self::block_of(&s, parent)
-                && let Some(record) = s.terminals.get(&key)
-                && let Some(parent) = record["address"].as_str()
+                && let Some(parent_record) = s.terminals.get(&key)
+                && let Some(parent) = parent_record["address"].as_str()
             {
                 record["parent"] = parent.into();
             }
