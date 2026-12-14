@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Isolated end-to-end smoke test for the Rex-backed hc endpoint."""
-import json, os, pathlib, selectors, shlex, shutil, signal, struct, subprocess, tempfile, time, unittest
+import json, os, pathlib, select, selectors, shlex, shutil, signal, struct, subprocess, tempfile, time, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HC = pathlib.Path(os.environ.get("HC_BIN", ROOT / "target/debug/hc"))
@@ -177,6 +177,19 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(finished_rm.returncode, 0, finished_rm.stderr.decode())
 
                 interactive_run = hc_json("run", "--bg", "--name", "interactive", "bash")
+                events = subprocess.Popen(
+                    [str(HC), "events", "--terminal", "interactive"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    ready, _, _ = select.select([events.stdout], [], [], 3)
+                    self.assertTrue(ready, "plain events produced no snapshot")
+                    first = events.stdout.readline()
+                    self.assertTrue(first, "plain events produced no snapshot line")
+                    snapshot = json.loads(first)
+                    self.assertEqual(snapshot["terminals"][0]["name"], "interactive")
+                finally:
+                    events.kill()
+                    events.wait()
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)

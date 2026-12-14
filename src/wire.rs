@@ -76,7 +76,7 @@ impl Gate {
 struct Connection {
     core: Arc<Core>,
     hello: Value,
-    framed: bool,
+    framed: AtomicBool,
     out: Mutex<Box<dyn Write + Send>>,
     channels: Mutex<HashMap<u32, Arc<Gate>>>,
     closed: AtomicBool,
@@ -86,13 +86,13 @@ impl Connection {
     fn frame(&self, ch: u32, kind: u8, p: &[u8]) -> Result<()> {
         ensure!(p.len() <= MAX_PAYLOAD, "frame too large");
         let mut out = self.out.lock().unwrap();
-        if self.framed {
+        if self.framed.load(Ordering::Relaxed) {
             out.write_all(&ch.to_le_bytes())?;
             out.write_all(&[kind])?;
             out.write_all(&(p.len() as u32).to_le_bytes())?;
         }
         out.write_all(p)?;
-        if !self.framed {
+        if !self.framed.load(Ordering::Relaxed) {
             out.write_all(b"\n")?;
         }
         out.flush()?;
@@ -145,7 +145,7 @@ impl Connection {
             }
             "events.subscribe" => match self.core.link.subscribe(p) {
                 Ok((ch, rx, mut snapshot)) => {
-                    let framed = self.framed;
+                    let framed = self.framed.load(Ordering::Relaxed);
                     if framed {
                         let gate = self.channel(ch);
                         self.reply(id, Ok(snapshot))?;
@@ -165,7 +165,7 @@ impl Connection {
                 Err(e) => self.reply(id, Err(e)),
             },
             "terminal.attach" => {
-                if !self.framed {
+                if !self.framed.load(Ordering::Relaxed) {
                     return self.reply(
                         id,
                         Err(anyhow::Error::new(RpcError(json!({
@@ -391,7 +391,7 @@ where
     let this = Arc::new(Connection {
         core,
         hello,
-        framed: false,
+        framed: AtomicBool::new(false),
         out: Mutex::new(Box::new(output)),
         channels: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
@@ -400,9 +400,7 @@ where
     this.call(req)?;
     // The first reply is always one JSON line. Only a framed hello changes
     // what later bytes mean.
-    let mut this = Arc::try_unwrap(this).ok().unwrap();
-    this.framed = framed;
-    let this = Arc::new(this);
+    this.framed.store(framed, Ordering::Relaxed);
     let tick = Arc::downgrade(&this);
     std::thread::spawn(move || {
         loop {
@@ -411,7 +409,7 @@ where
             if c.closed.load(Ordering::Relaxed) {
                 break;
             }
-            if c.framed
+            if c.framed.load(Ordering::Relaxed)
                 && c.frame(
                     0,
                     DATA,
