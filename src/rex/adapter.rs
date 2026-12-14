@@ -341,6 +341,7 @@ impl EventFilter {
 }
 
 struct Subscriber {
+    channel: u32,
     tx: async_channel::Sender<Stream>,
     filter: EventFilter,
 }
@@ -2883,6 +2884,7 @@ impl Link for RexLink {
                 .collect(),
         };
         let (tx, rx) = async_channel::unbounded();
+        let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         // Subscribed first: whatever changes while the snapshot is read comes after its seq.
         let seq = {
             let mut hub = self
@@ -2890,6 +2892,7 @@ impl Link for RexLink {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             hub.subscribers.push(Subscriber {
+                channel,
                 tx,
                 filter: filter.clone(),
             });
@@ -2901,7 +2904,6 @@ impl Link for RexLink {
             .flat_map(|s| s.records(true))
             .filter(|record| filter.wants_terminals() && filter.matches_record(record))
             .collect();
-        let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         Ok((
             channel,
             rx,
@@ -2970,6 +2972,11 @@ impl Link for RexLink {
     }
 
     fn detach(&self, channel: u32) {
+        self.hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
+            .retain(|subscriber| subscriber.channel != channel);
         let Some(server) = self
             .routes
             .lock()
