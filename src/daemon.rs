@@ -120,6 +120,12 @@ pub fn serve(
     }
     let listener =
         ipc::bind(&socket).with_context(|| format!("cannot listen at {}", socket.display()))?;
+    let lost = core.link.lost();
+    std::thread::spawn(move || {
+        let _ = lost.recv_blocking();
+        eprintln!("herdr-rex-bridge: Rex disconnected; exiting so the next hc command reconnects");
+        std::process::exit(0);
+    });
     eprintln!("herdr-rex-bridge: serving Rex at {}", socket.display());
     loop {
         let stream = match listener.accept() {
