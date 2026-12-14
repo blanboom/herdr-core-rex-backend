@@ -1875,7 +1875,8 @@ impl Inner {
         let rows = record
             .as_ref()
             .and_then(|r| r["rows"].as_u64())
-            .unwrap_or(0);
+            .filter(|rows| *rows > 0)
+            .unwrap_or(120);
         let mut wanted_lines = p["lines"].as_u64().unwrap_or(0);
         if record.as_ref().is_some_and(|r| r["state"] == "finished") {
             wanted_lines = wanted_lines.min(1000);
