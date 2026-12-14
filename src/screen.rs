@@ -221,6 +221,13 @@ fn image_data<T: Default>(
         .then_some(out)
 }
 
+fn terminal_data<T: Default>(term: GhosttyTerminal, data: GhosttyTerminalData) -> Option<T> {
+    let mut out = T::default();
+    ((unsafe { ghostty_terminal_get(term, data, &mut out as *mut _ as *mut c_void) })
+        == GHOSTTY_SUCCESS)
+        .then_some(out)
+}
+
 fn private_mode(term: GhosttyTerminal, mode: u16) -> bool {
     let mut value = GhosttyTerminalModeConfig {
         mode: mode | 0x8000,
@@ -236,9 +243,18 @@ fn private_mode(term: GhosttyTerminal, mode: u16) -> bool {
         && value.value
 }
 
+fn kitty_image_ref(id: u32, number: u32) -> String {
+    if number == 0 {
+        format!("i={id}")
+    } else {
+        format!("I={number}")
+    }
+}
+
 fn write_kitty_upload(
     out: &mut Vec<u8>,
     id: u32,
+    number: u32,
     format: GhosttyKittyImageFormat,
     width: u32,
     height: u32,
@@ -262,8 +278,9 @@ fn write_kitty_upload(
     for (i, chunk) in chunks.iter().enumerate() {
         let more = i + 1 < chunks.len();
         let header = if i == 0 {
+            let image_ref = kitty_image_ref(id, number);
             format!(
-                "a=t,f={f},i={id},s={width},v={height},q=2{}",
+                "a=t,f={f},{image_ref},s={width},v={height},q=2{}",
                 if more { ",m=1" } else { "" }
             )
         } else {
@@ -280,6 +297,41 @@ fn write_kitty_upload(
         out.extend(b"\x1b\\");
     }
     true
+}
+
+fn proportional_crop(total: u32, clip: u32, span: u32) -> u32 {
+    if clip == 0 || span == 0 {
+        return 0;
+    }
+    let clip = u64::from(clip.min(span));
+    let crop = u64::from(total).saturating_mul(clip) / u64::from(span);
+    crop.min(u64::from(total)) as u32
+}
+
+/// Crop the source pixels hidden in whole rows or columns above or left of
+/// the viewport. Explicitly sized Kitty placements scale their source evenly
+/// across their span; otherwise the crop follows the rendered pixel scale.
+fn hidden_source_pixels(
+    source_len: u32,
+    rendered_len: u32,
+    grid_span: u32,
+    clip: u32,
+    explicit_span: u32,
+    cell_len: u32,
+) -> u32 {
+    if clip == 0 || source_len == 0 {
+        return 0;
+    }
+    if explicit_span > 0 {
+        return proportional_crop(source_len, clip, grid_span.max(1));
+    }
+    let hidden = u64::from(clip).saturating_mul(u64::from(cell_len));
+    let scaled = if rendered_len > 0 {
+        u64::from(source_len).saturating_mul(hidden) / u64::from(rendered_len)
+    } else {
+        hidden
+    };
+    scaled.min(u64::from(source_len)) as u32
 }
 
 /// Re-upload direct images from a decoded snapshot and place their visible,
@@ -331,8 +383,6 @@ fn kitty_replay_vt(term: GhosttyTerminal) -> Vec<u8> {
                 if ghostty_kitty_graphics_placement_render_info(it, image, term, &mut info)
                     != GHOSTTY_SUCCESS
                     || !info.viewport_visible
-                    || info.viewport_col < 0
-                    || info.viewport_row < 0
                     || info.grid_cols == 0
                     || info.grid_rows == 0
                     || info.source_width == 0
@@ -355,10 +405,13 @@ fn kitty_replay_vt(term: GhosttyTerminal) -> Vec<u8> {
                     ) else {
                         continue;
                     };
+                    let number = image_data::<u32>(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_NUMBER)
+                        .unwrap_or(0);
                     if pixels.ptr.is_null()
                         || !write_kitty_upload(
                             &mut body,
                             id,
+                            number,
                             format,
                             width,
                             height,
@@ -375,34 +428,107 @@ fn kitty_replay_vt(term: GhosttyTerminal) -> Vec<u8> {
                 let placement =
                     placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID)
                         .unwrap_or(0);
-                let x_offset =
+                let mut x_offset =
                     placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET)
                         .unwrap_or(0);
-                let y_offset =
+                let mut y_offset =
                     placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET)
                         .unwrap_or(0);
                 let z =
                     placement_data::<i32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z).unwrap_or(0);
+                let mut columns =
+                    placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS)
+                        .unwrap_or(0);
+                let mut rows =
+                    placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS)
+                        .unwrap_or(0);
+                let clip_cols = info.viewport_col.min(0).unsigned_abs();
+                let clip_rows = info.viewport_row.min(0).unsigned_abs();
+                if clip_cols >= info.grid_cols || clip_rows >= info.grid_rows {
+                    continue;
+                }
+                let (Some(term_cols), Some(term_rows), Some(width_px), Some(height_px)) = (
+                    terminal_data::<u16>(term, GHOSTTY_TERMINAL_DATA_COLS),
+                    terminal_data::<u16>(term, GHOSTTY_TERMINAL_DATA_ROWS),
+                    terminal_data::<u32>(term, GHOSTTY_TERMINAL_DATA_WIDTH_PX),
+                    terminal_data::<u32>(term, GHOSTTY_TERMINAL_DATA_HEIGHT_PX),
+                ) else {
+                    continue;
+                };
+                let cell_width = width_px / u32::from(term_cols).max(1);
+                let cell_height = height_px / u32::from(term_rows).max(1);
+                let hidden_width = hidden_source_pixels(
+                    info.source_width,
+                    info.pixel_width,
+                    info.grid_cols,
+                    clip_cols,
+                    columns,
+                    cell_width,
+                );
+                let hidden_height = hidden_source_pixels(
+                    info.source_height,
+                    info.pixel_height,
+                    info.grid_rows,
+                    clip_rows,
+                    rows,
+                    cell_height,
+                );
+                let source_width = info.source_width.saturating_sub(hidden_width);
+                let source_height = info.source_height.saturating_sub(hidden_height);
+                if source_width == 0 || source_height == 0 {
+                    continue;
+                }
+                let source_x = info.source_x.saturating_add(hidden_width);
+                let source_y = info.source_y.saturating_add(hidden_height);
+                if clip_cols > 0 {
+                    columns = columns.saturating_sub(clip_cols);
+                    x_offset = 0;
+                }
+                if clip_rows > 0 {
+                    rows = rows.saturating_sub(clip_rows);
+                    y_offset = 0;
+                }
+                if columns == 0
+                    && placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS)
+                        .unwrap_or(0)
+                        > 0
+                {
+                    continue;
+                }
+                if rows == 0
+                    && placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS)
+                        .unwrap_or(0)
+                        > 0
+                {
+                    continue;
+                }
                 body.extend(
-                    format!("\x1b[{};{}H", info.viewport_row + 1, info.viewport_col + 1).as_bytes(),
+                    format!(
+                        "\x1b[{};{}H",
+                        info.viewport_row.max(0) + 1,
+                        info.viewport_col.max(0) + 1
+                    )
+                    .as_bytes(),
                 );
                 let placement_id = if placement == 0 {
                     String::new()
                 } else {
                     format!(",p={placement}")
                 };
-                body.extend(
-                    format!(
-                        "\x1b_Ga=p,i={id}{placement_id},c={},r={},x={},y={},w={},h={},X={x_offset},Y={y_offset},z={z},C=1,q=2\x1b\\",
-                        info.grid_cols,
-                        info.grid_rows,
-                        info.source_x,
-                        info.source_y,
-                        info.source_width,
-                        info.source_height,
-                    )
-                    .as_bytes(),
-                );
+                let number =
+                    image_data::<u32>(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_NUMBER).unwrap_or(0);
+                let image_ref = kitty_image_ref(id, number);
+                let mut command = format!("\x1b_Ga=p,{image_ref}{placement_id}");
+                if columns > 0 {
+                    command.push_str(&format!(",c={columns}"));
+                }
+                if rows > 0 {
+                    command.push_str(&format!(",r={rows}"));
+                }
+                command.push_str(&format!(
+                    ",x={source_x},y={source_y},w={source_width},h={source_height},X={x_offset},Y={y_offset},z={z},C=1,q=2\x1b\\"
+                ));
+                body.extend(command.as_bytes());
             }
         }
         ghostty_kitty_graphics_placement_iterator_free(it);
@@ -925,6 +1051,77 @@ mod tests {
         assert!(text.contains("x=0,y=0,w=1,h=1"));
         assert!(text.contains("C=1,q=2\x1b\\"));
         let dst = new();
+        write(&dst, &vt);
+        assert_eq!(kitty_placement_count(&dst), 1);
+    }
+
+    fn rgba_base64(width: usize, height: usize) -> String {
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| [i as u8, 0, 255, 255])
+            .collect();
+        base64::engine::general_purpose::STANDARD.encode(pixels)
+    }
+
+    #[test]
+    fn snapshot_replays_numbered_kitty_images_with_their_number() {
+        let src = new();
+        let payload = rgba_base64(1, 1);
+        write(
+            &src,
+            format!("\x1b_Ga=T,f=32,I=42,s=1,v=1,c=1,r=1,q=2;{payload}\x1b\\").as_bytes(),
+        );
+        let vt = snapshot_vt(&snapshot(&src)).unwrap();
+        let text = String::from_utf8_lossy(&vt);
+        assert!(text.contains(",I=42,"), "{text}");
+        let dst = new();
+        write(&dst, &vt);
+        assert_eq!(kitty_placement_count(&dst), 1);
+    }
+
+    #[test]
+    fn snapshot_replays_native_sized_images_without_cell_scaling() {
+        let src = new();
+        unsafe { ghostty_terminal_resize(src.0, 30, 5, 10, 20) };
+        let payload = rgba_base64(10, 20);
+        write(
+            &src,
+            format!("\x1b_Ga=T,f=32,i=9,s=10,v=20,q=2;{payload}\x1b\\").as_bytes(),
+        );
+        let vt = snapshot_vt(&snapshot(&src)).unwrap();
+        let text = String::from_utf8_lossy(&vt);
+        let placement = text
+            .split("\x1b_Ga=p,")
+            .nth(1)
+            .and_then(|rest| rest.split("\x1b\\").next())
+            .expect("placement command");
+        assert!(!placement.contains(",c="), "{placement}");
+        assert!(!placement.contains(",r="), "{placement}");
+        let dst = new();
+        unsafe { ghostty_terminal_resize(dst.0, 30, 5, 10, 20) };
+        write(&dst, &vt);
+        assert_eq!(kitty_placement_count(&dst), 1);
+    }
+
+    #[test]
+    fn snapshot_replays_images_partly_scrolled_above_the_viewport() {
+        let src = new();
+        unsafe { ghostty_terminal_resize(src.0, 30, 5, 10, 20) };
+        let payload = rgba_base64(10, 40);
+        write(&src, b"\x1b[4;1H");
+        write(
+            &src,
+            format!("\x1b_Ga=T,f=32,i=10,s=10,v=40,c=1,r=2,q=2;{payload}\x1b\\").as_bytes(),
+        );
+        write(&src, b"\n\n\n\n");
+        let vt = snapshot_vt(&snapshot(&src)).unwrap();
+        let text = String::from_utf8_lossy(&vt);
+        assert!(text.contains("\x1b_Ga=p,i=10"), "{text}");
+        assert!(text.contains("\x1b[1;1H"), "{text}");
+        assert!(text.contains("y=20"), "{text}");
+        assert!(text.contains("h=20"), "{text}");
+        assert!(text.contains(",r=1,"), "{text}");
+        let dst = new();
+        unsafe { ghostty_terminal_resize(dst.0, 30, 5, 10, 20) };
         write(&dst, &vt);
         assert_eq!(kitty_placement_count(&dst), 1);
     }
