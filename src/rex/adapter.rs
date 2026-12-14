@@ -898,6 +898,11 @@ impl Inner {
         if let Some(address) = record["address"].as_str() {
             record["address"] = Self::qualified(s, address).into();
         }
+        if let Some(parent) = record["parent"].as_str()
+            && !parent.contains('/')
+        {
+            record["parent"] = Self::qualified(s, parent).into();
+        }
         record
     }
 
@@ -1615,18 +1620,36 @@ impl Inner {
         let mut record =
             Self::fresh_record(&address, &record_name, labels.clone(), &effective_argv, cwd);
         if p["no_parent"] != true {
-            let local = local_terminal;
-            let parent = p["parent"]
-                .as_str()
-                .filter(|parent| !parent.is_empty())
-                .map(local)
-                .or_else(|| p["caller"].as_str().map(local));
-            if let Some(parent) = parent
-                && let Some(key) = Self::block_of(&s, parent)
-                && let Some(parent_record) = s.terminals.get(&key)
-                && let Some(parent) = parent_record["address"].as_str()
-            {
+            let explicit = p["parent"].as_str().filter(|parent| !parent.is_empty());
+            let caller = p["caller"].as_str().filter(|caller| !caller.is_empty());
+            if let Some(parent) = explicit {
+                // An explicit parent must be on the machine where the child runs.
+                // Accept this machine's qualified spelling, but never strip an
+                // unrelated machine prefix and accidentally choose a local twin.
+                let own_prefix = (!s.prefix.is_empty()).then_some(s.prefix.as_str());
+                let local = parent
+                    .split_once('/')
+                    .and_then(|(machine, local)| (Some(machine) == own_prefix).then_some(local))
+                    .unwrap_or(parent);
+                let found = Self::block_of(&s, local).and_then(|key| {
+                    s.terminals
+                        .get(&key)
+                        .and_then(|record| record["address"].as_str().map(str::to_owned))
+                });
+                let Some(parent) = found else {
+                    return Err(rpc("not_found", format!("no parent terminal {parent}")));
+                };
                 record["parent"] = parent.into();
+            } else if let Some(caller) = caller {
+                if caller.contains('/') {
+                    // A caller on another machine stays qualified, as stock hc keeps it.
+                    record["parent"] = caller.into();
+                } else if let Some(key) = Self::block_of(&s, caller)
+                    && let Some(parent_record) = s.terminals.get(&key)
+                    && let Some(parent) = parent_record["address"].as_str()
+                {
+                    record["parent"] = parent.into();
+                }
             }
         }
         // Known by its address until a document or an attach makes its block.
