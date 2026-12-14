@@ -120,6 +120,12 @@ class SmokeTest(unittest.TestCase):
             def hc_json(*args):
                 result = hc("--json", *args)
                 return json.loads(result.stdout)
+            def hc_json_env(extra, *args):
+                cmd_env = dict(env, **extra)
+                result = subprocess.run([str(HC), "--json", *args], env=cmd_env, capture_output=True, timeout=20)
+                if result.returncode:
+                    raise AssertionError(f"hc {args}: rc={result.returncode} {result.stdout.decode()} {result.stderr.decode()}")
+                return json.loads(result.stdout)
             try:
                 waiting = subprocess.Popen(
                     [str(HC), "--json", "server", "status"],
@@ -170,7 +176,7 @@ class SmokeTest(unittest.TestCase):
                 finished_rm = hc("rm", "echo-ok", check=False)
                 self.assertEqual(finished_rm.returncode, 0, finished_rm.stderr.decode())
 
-                hc_json("run", "--bg", "--name", "interactive", "bash")
+                interactive_run = hc_json("run", "--bg", "--name", "interactive", "bash")
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)
@@ -220,6 +226,11 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(remote_run["output"], "remote-ok")
                 machines = hc_json("machine", "ls")["machines"]
                 self.assertTrue(any(m["name"] == "remote1" and m["state"] == "connected" for m in machines))
+                remote_child = hc_json_env(
+                    {"HC_TERMINAL_ID": interactive_run["address"]},
+                    "run", "--on", "remote1", "--name", "remote-child", "true")
+                self.assertEqual(remote_child["parent"], interactive_run["address"])
+                self.assertEqual(remote_child["die_with_parent"], True)
                 removed = hc_json("machine", "rm", "remote1")
                 self.assertEqual(removed["removed"], True)
 

@@ -432,6 +432,8 @@ struct State {
     /// The machine name Herdr knows this server by (a Rex host's label);
     /// empty for the home server. Addresses Herdr sees are `<prefix>/<address>`.
     prefix: String,
+    /// On a host, the home core whose ids are stripped back to bare local addresses.
+    home_core: Option<CoreIdentity>,
     next_pending: u32,
     channels: HashMap<u32, Channel>,
 }
@@ -513,7 +515,14 @@ impl RexLink {
         core: CoreIdentity,
     ) -> Result<RexLink> {
         let hub = Arc::new(Mutex::new(Hub::default()));
-        let home = Inner::open(control, endpoint, saved.clone(), hub.clone(), String::new())?;
+        let home = Inner::open(
+            control,
+            endpoint,
+            saved.clone(),
+            hub.clone(),
+            String::new(),
+            None,
+        )?;
         let home_host = home
             .call("server.status", json!({}))
             .ok()
@@ -588,6 +597,7 @@ impl Inner {
         saved_at: std::path::PathBuf,
         hub: Arc<Mutex<Hub>>,
         prefix: String,
+        home_core: Option<CoreIdentity>,
     ) -> Result<Arc<Inner>> {
         let (inputs, queue) = mpsc::channel();
         let saved: Saved = std::fs::read(&saved_at)
@@ -671,6 +681,7 @@ impl Inner {
             mod_panes: saved.mod_panes,
             hub,
             prefix,
+            home_core,
             next_pending,
             ..State::default()
         };
@@ -941,10 +952,18 @@ impl Inner {
         if let Some(address) = record["address"].as_str() {
             record["address"] = Self::qualified(s, address).into();
         }
-        if let Some(parent) = record["parent"].as_str()
-            && !parent.contains('/')
-        {
-            record["parent"] = Self::qualified(s, parent).into();
+        if let Some(parent) = record["parent"].as_str() {
+            if parent.contains('/') {
+                if let Some((machine, local)) = parent.split_once('/')
+                    && s.home_core
+                        .as_ref()
+                        .is_some_and(|home| machine == home.id || machine == home.name)
+                {
+                    record["parent"] = local.into();
+                }
+            } else {
+                record["parent"] = Self::qualified(s, parent).into();
+            }
         }
         record
     }
@@ -2766,13 +2785,13 @@ impl Hosts {
                 )
             };
             if lost {
-                self.connect(&label, &entry);
+                self.connect(home, &label, &entry);
             }
         }
     }
 
     /// Tries a host's endpoints in order; the first that answers is its server.
-    fn connect(&self, label: &str, entry: &Value) {
+    fn connect(&self, home: &Arc<Inner>, label: &str, entry: &Value) {
         let mut why = String::from("it has no endpoints");
         for endpoint in entry["endpoints"]
             .as_array()
@@ -2793,6 +2812,7 @@ impl Hosts {
                         self.dir.join(format!("rex-{id}.json")),
                         self.hub.clone(),
                         label.to_owned(),
+                        home.lock().core.clone(),
                     )
                 });
                 match opened {
