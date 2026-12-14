@@ -893,7 +893,7 @@ impl Inner {
             // the bridge's saved metadata is.
             let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
             if let Some(meta) = s.terminal_meta.get(&address).cloned() {
-                for key in ["name", "labels", "argv", "cwd", "created_ms"] {
+                for key in ["name", "labels", "argv", "cwd", "created_ms", "parent"] {
                     if let Some(value) = meta.get(key) {
                         record[key] = value.clone();
                     }
@@ -1527,8 +1527,23 @@ impl Inner {
         let env_address = Self::qualified(&s, &address);
         let options = Self::terminal_env(options, &env_address);
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
-        let record =
+        let mut record =
             Self::fresh_record(&address, &record_name, labels.clone(), &effective_argv, cwd);
+        if p["no_parent"] != true {
+            let local = |address: &str| address.rsplit('/').next().unwrap_or(address);
+            let parent = p["parent"]
+                .as_str()
+                .filter(|parent| !parent.is_empty())
+                .map(local)
+                .or_else(|| p["caller"].as_str().map(local));
+            if let Some(parent) = parent
+                && let Some(key) = Self::block_of(&s, parent)
+                && let Some(record) = s.terminals.get(&key)
+                && let Some(parent) = record["address"].as_str()
+            {
+                record["parent"] = parent.into();
+            }
+        }
         // Known by its address until a document or an attach makes its block.
         s.terminals.insert(address.clone(), record.clone());
         s.pending.insert(
