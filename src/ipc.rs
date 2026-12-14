@@ -150,6 +150,7 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::Authorization::*;
@@ -184,6 +185,7 @@ mod windows {
     struct Pipe {
         handle: OwnedHandle,
         read_stopped: OwnedHandle,
+        nonblocking: AtomicBool,
     }
 
     impl Pipe {
@@ -192,6 +194,7 @@ mod windows {
             Ok(Self {
                 handle,
                 read_stopped: event()?,
+                nonblocking: AtomicBool::new(false),
             })
         }
 
@@ -251,6 +254,31 @@ mod windows {
         }
 
         fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.nonblocking.load(Ordering::Relaxed) && !buf.is_empty() {
+                // Overlapped ReadFile waits when the pipe is empty, which would
+                // starve the caller's write side. This stream has one reader, so
+                // a positive byte count cannot be consumed before the read below.
+                let mut available = 0u32;
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.raw(),
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        &mut available,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return match unsafe { GetLastError() } {
+                        ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED => Ok(0),
+                        err => Err(io::Error::from_raw_os_error(err as i32)),
+                    };
+                }
+                if available == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+            }
             self.io(true, |h, ov| unsafe {
                 ReadFile(
                     h,
@@ -289,6 +317,11 @@ mod windows {
 
         pub fn shutdown_write(&self) -> io::Result<()> {
             // Windows named pipes have no independent write-side shutdown.
+            Ok(())
+        }
+
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+            self.0.nonblocking.store(nonblocking, Ordering::Relaxed);
             Ok(())
         }
     }

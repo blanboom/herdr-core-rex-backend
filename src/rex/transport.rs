@@ -831,6 +831,8 @@ impl RexStream {
         match self {
             #[cfg(unix)]
             RexStream::Unix(s) => s.set_nonblocking(nonblocking),
+            #[cfg(windows)]
+            RexStream::Pipe(s) => s.set_nonblocking(nonblocking),
             _ => self
                 .tcp()
                 .map_or(Ok(()), |s| s.set_nonblocking(nonblocking)),
