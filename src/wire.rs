@@ -18,26 +18,18 @@ pub const MAX_PAYLOAD: usize = 16 << 20;
 const MAX_GRID_CELLS: u32 = 65536;
 
 /// Rex's grid bound, reached without failing very large physical windows:
-/// scale the requested terminal down instead of cutting off its viewer.
+/// keep the wrapping width exact and truncate height instead of cutting off
+/// the viewer.
 fn clamp_size(cols: u64, rows: u64) -> Option<(u16, u16)> {
     if cols == 0 || rows == 0 {
         return None;
     }
-    let mut cols = cols.min(u64::from(u16::MAX)) as u16;
-    let mut rows = rows.min(u64::from(u16::MAX)) as u16;
-    let cells = u32::from(cols) * u32::from(rows);
-    if cells > MAX_GRID_CELLS {
-        let scale = (f64::from(MAX_GRID_CELLS) / f64::from(cells)).sqrt();
-        cols = ((f64::from(cols) * scale).floor() as u16).max(1);
-        rows = ((f64::from(rows) * scale).floor() as u16).max(1);
-        while u32::from(cols) * u32::from(rows) > MAX_GRID_CELLS {
-            if cols >= rows && cols > 1 {
-                cols -= 1;
-            } else {
-                rows -= 1;
-            }
-        }
-    }
+    // Width is the wrapping contract with the program. Keep it exact and spend
+    // the cell budget on as many rows as fit; a narrower grid would rewrap
+    // every line in the wider viewer.
+    let cols = cols.min(u64::from(u16::MAX)) as u16;
+    let row_budget = (MAX_GRID_CELLS / u32::from(cols)).max(1);
+    let rows = rows.min(u64::from(u16::MAX)).min(u64::from(row_budget)) as u16;
     Some((cols, rows))
 }
 const DATA: u8 = 0;
@@ -482,10 +474,9 @@ where
 mod tests {
     use super::*;
     #[test]
-    fn oversized_windows_are_scaled_into_rex_grid_bounds() {
+    fn oversized_windows_keep_their_wrapping_width() {
         let (cols, rows) = clamp_size(512, 256).unwrap();
-        assert!(u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS);
-        assert!(cols > 256 && rows > 100, "{cols}x{rows}");
+        assert_eq!((cols, rows), (512, 128), "width stays exact");
         assert_eq!(clamp_size(0, 24), None);
         let (cols, rows) = clamp_size(u64::from(u16::MAX) * 2, u64::from(u16::MAX) * 2).unwrap();
         assert!(u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS);
