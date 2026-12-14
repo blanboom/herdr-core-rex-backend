@@ -163,6 +163,25 @@ class SmokeTest(unittest.TestCase):
                 self.assertNotEqual(invalid.returncode, 0)
                 self.assertIn("invalid_params", (invalid.stdout + invalid.stderr).decode())
 
+                remote_endpoint = f"unix://{root}/rex2-run/server.sock"
+                remote_env = dict(env,
+                                  XDG_STATE_HOME=str(root / "state2"),
+                                  XDG_CONFIG_HOME=str(root / "config2"),
+                                  REX_RUNTIME_DIR=str(root / "rex2-run"))
+                started = subprocess.run(
+                    ["rex", "--autostart=false", "-S", remote_endpoint, "server", "start"],
+                    env=remote_env, capture_output=True, timeout=10)
+                self.assertEqual(started.returncode, 0, started.stderr.decode())
+                added = hc_json("machine", "add", remote_endpoint, "--name", "remote1")
+                self.assertEqual(added["state"], "connected")
+                remote_run = hc_json("run", "--on", "remote1", "--name", "remote-term", "--", "echo", "remote-ok")
+                self.assertEqual(remote_run["address"], "remote1/" + remote_run["wait"]["terminal"])
+                self.assertEqual(remote_run["output"], "remote-ok")
+                machines = hc_json("machine", "ls")["machines"]
+                self.assertTrue(any(m["name"] == "remote1" and m["state"] == "connected" for m in machines))
+                removed = hc_json("machine", "rm", "remote1")
+                self.assertEqual(removed["removed"], True)
+
                 framed = Framed([str(HC), "connect"], env)
                 self.assertEqual(framed.hello["backend"], "rex")
                 self.assertEqual(framed.hello["core"], status["core"])
@@ -200,6 +219,13 @@ class SmokeTest(unittest.TestCase):
                 framed.close()
                 framed = None
 
+                old_pid = bridge_pid
+                os.kill(old_pid, signal.SIGTERM)
+                restarted = eventually(lambda: (lambda st: st if st["pid"] != old_pid else None)(hc_json("server", "status")))
+                self.assertEqual(restarted["core"], status["core"])
+                bridge_pid = restarted["pid"]
+                self.assertIn("smoke-typed", hc_json("read", "interactive")["text"])
+
                 stock = os.environ.get("STOCK_HC")
                 if stock:
                     stock_result = subprocess.run([stock, "ls"], env=env, capture_output=True, timeout=10)
@@ -214,6 +240,10 @@ class SmokeTest(unittest.TestCase):
                 if framed:
                     framed.close()
                 subprocess.run(["rex", "--autostart=false", "-S", endpoint, "server", "stop"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                subprocess.run(["rex", "--autostart=false", "-S", f"unix://{root}/rex2-run/server.sock", "server", "stop"],
+                               env=dict(env, XDG_STATE_HOME=str(root / "state2"), XDG_CONFIG_HOME=str(root / "config2"),
+                                        REX_RUNTIME_DIR=str(root / "rex2-run")),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
                 if bridge_pid:
                     try:
