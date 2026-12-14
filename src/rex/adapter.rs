@@ -540,6 +540,27 @@ impl RexLink {
             hub: hub.clone(),
             stop: AtomicBool::new(false),
         });
+        let heartbeat_hub = Arc::downgrade(&hub);
+        let _ = std::thread::Builder::new()
+            .name("hc-event-heartbeats".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(15));
+                    let Some(hub) = heartbeat_hub.upgrade() else {
+                        break;
+                    };
+                    let mut hub = hub
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let line = format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","method":"heartbeat","params":{"seq":hub.seq}})
+                    )
+                    .into_bytes();
+                    hub.subscribers
+                        .retain(|sub| sub.tx.try_send(Stream::Data(line.clone())).is_ok());
+                }
+            });
         Ok(RexLink {
             home,
             hosts,
@@ -891,6 +912,7 @@ impl Inner {
     }
 
     fn emit(s: &State, mut line: Value) {
+        line["jsonrpc"] = "2.0".into();
         let mut hub = s
             .hub
             .lock()

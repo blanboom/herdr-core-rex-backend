@@ -12,7 +12,6 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 pub const MAX_PAYLOAD: usize = 16 << 20;
 const MAX_GRID_CELLS: u32 = 65536;
@@ -401,26 +400,6 @@ where
     // The first reply is always one JSON line. Only a framed hello changes
     // what later bytes mean.
     this.framed.store(framed, Ordering::Relaxed);
-    let tick = Arc::downgrade(&this);
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let Some(c) = tick.upgrade() else { break };
-            if c.closed.load(Ordering::Relaxed) {
-                break;
-            }
-            if c.framed.load(Ordering::Relaxed)
-                && c.frame(
-                    0,
-                    DATA,
-                    br#"{"jsonrpc":"2.0","method":"heartbeat","params":{}}"#,
-                )
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
     let run = || -> Result<()> {
         loop {
             let req: Value = if framed {
@@ -473,6 +452,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     #[test]
     fn oversized_windows_keep_their_wrapping_width() {
         let (cols, rows) = clamp_size(512, 256).unwrap();

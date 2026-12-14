@@ -187,6 +187,13 @@ class SmokeTest(unittest.TestCase):
                     self.assertTrue(first, "plain events produced no snapshot line")
                     snapshot = json.loads(first)
                     self.assertEqual(snapshot["terminals"][0]["name"], "interactive")
+                    hc_json("label", "interactive", "event.probe=yes")
+                    ready, _, _ = select.select([events.stdout], [], [], 3)
+                    self.assertTrue(ready, "plain events produced no label event")
+                    event = json.loads(events.stdout.readline())
+                    self.assertEqual(event["jsonrpc"], "2.0")
+                    self.assertEqual(event["method"], "event")
+                    self.assertEqual(event["params"]["type"], "labels")
                 finally:
                     events.kill()
                     events.wait()
