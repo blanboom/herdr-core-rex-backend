@@ -302,7 +302,7 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("automatic_input", framed.hello["features"])
                 self.assertIn("hello", framed.hello["methods"])
                 self.assertIn("terminal.attach", framed.hello["methods"])
-                document = framed.call("doc.get")["value"]
+                document = framed.call("doc.get", {"name": "herdr-app"})["value"]
                 self.assertTrue(any(
                     pane.get("content", {}).get("terminal") == native_address
                     for space in document["spaces"]

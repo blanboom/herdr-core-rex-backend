@@ -2390,13 +2390,25 @@ impl Inner {
             .collect()
     }
 
-    fn doc_get(&self) -> Value {
+    fn doc_get(&self, p: &Value) -> Result<Value> {
+        if p["name"].as_str() != Some("herdr-app") {
+            return Err(rpc(
+                "unsupported",
+                "Rex backs only the herdr-app layout document",
+            ));
+        }
         let mut s = self.lock();
         Self::changed(&mut s);
-        json!({ "value": s.doc, "version": s.version })
+        Ok(json!({ "value": s.doc, "version": s.version }))
     }
 
     fn doc_set(&self, p: &Value) -> Result<Value> {
+        if p["name"].as_str() != Some("herdr-app") {
+            return Err(rpc(
+                "unsupported",
+                "Rex backs only the herdr-app layout document",
+            ));
+        }
         let _writing = self
             .writing
             .lock()
@@ -3222,7 +3234,7 @@ impl Link for RexLink {
             }
             "templates.list" => Ok(json!({ "templates": [] })),
             "rpc.discover" => Ok(openrpc()),
-            "doc.get" => Ok(self.on(&params)?.doc_get()),
+            "doc.get" => self.on(&params)?.doc_get(&params),
             "doc.set" => self.on(&params)?.doc_set(&params),
             "machine.list" => Ok(json!({ "machines": self.hosts.list(&self.home) })),
             "machine.add" => self.hosts.add(
