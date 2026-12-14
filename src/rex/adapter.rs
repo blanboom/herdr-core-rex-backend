@@ -612,13 +612,54 @@ impl Inner {
             .map(|(herdr, rex)| (herdr.clone(), rex.clone()))
             .collect();
         for (old, rex) in legacy {
-            next_pending += 1;
-            let new = terminal_address(next_pending);
+            let existing = saved
+                .aliases
+                .iter()
+                .find(|(herdr, other)| *other == &rex && parse_terminal_id(herdr).is_some())
+                .map(|(herdr, _)| herdr.clone());
+            let new = existing.unwrap_or_else(|| {
+                next_pending += 1;
+                terminal_address(next_pending)
+            });
             saved.aliases.remove(&old);
             saved.aliases.insert(new.clone(), rex.clone());
             saved.legacy_aliases.insert(old.clone(), rex);
             if let Some(meta) = saved.terminal_meta.remove(&old) {
-                saved.terminal_meta.insert(new, meta);
+                saved.terminal_meta.entry(new).or_insert(meta);
+            }
+        }
+        // A creation event can beat a create reply in older saved state and
+        // leave two forward aliases for one block. Keep the metadata-bearing
+        // (or lowest) id as canonical; the loser still resolves for programs
+        // that inherited it in HC_TERMINAL_ID, but no longer owns the block.
+        let mut by_rex: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (herdr, rex) in &saved.aliases {
+            if rex.starts_with("block:") && parse_terminal_id(herdr).is_some() {
+                by_rex.entry(rex.clone()).or_default().push(herdr.clone());
+            }
+        }
+        for (rex, ids) in by_rex {
+            if ids.len() < 2 {
+                continue;
+            }
+            let canonical = ids
+                .iter()
+                .find(|id| saved.terminal_meta.contains_key(*id))
+                .or_else(|| {
+                    ids.iter()
+                        .min_by_key(|id| parse_terminal_id(id).unwrap_or(u32::MAX))
+                })
+                .expect("duplicate aliases")
+                .clone();
+            for id in ids {
+                if id == canonical {
+                    continue;
+                }
+                saved.aliases.remove(&id);
+                saved.legacy_aliases.insert(id.clone(), rex.clone());
+                if let Some(meta) = saved.terminal_meta.remove(&id) {
+                    saved.terminal_meta.entry(canonical.clone()).or_insert(meta);
+                }
             }
         }
         saved.next_terminal = next_pending;
