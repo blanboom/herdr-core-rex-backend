@@ -1012,6 +1012,15 @@ fn write_frame_shared(
     write_frame(&mut *out, channel, kind, payload)
 }
 
+/// Restore the outer terminal after a full-screen attached program, matching
+/// stock hc's cleanup sequence: synchronized output and key modes off, leave
+/// alternate screens, default modes/scroll region/cursor/charset/colors.
+const ATTACH_RESET: &[u8] = b"\x1b[?2026l\x1b[?1049h\x1b[=0;1u\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[=0;1u\
+\x1b[>4;0m\x1b7\x1b[4l\x1b[20l\x1b[?1l\x1b[?5l\x1b[?6l\x1b[?66l\x1b[?67l\x1b[?69l\x1b[?9l\x1b[?1000l\x1b[?1001l\
+\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?2031l\
+\x1b[?2033l\x1b[?2048l\x1b[?7h\x1b[?25h\x1b[?1007h\x1b[r\x1b8\x1b[0 q\x1b(B\x1b[0m\
+\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\x1b]22;\x1b\\\r\n";
+
 /// Default ctrl+\, in the keyboard encodings stock hc recognizes.
 fn find_detach(input: &[u8]) -> Option<usize> {
     let ctrl_only = |mods: &str| {
@@ -1181,6 +1190,10 @@ fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
         }
     }
     done.store(true, Ordering::Relaxed);
+    if !observe {
+        stdout.write_all(ATTACH_RESET)?;
+        stdout.flush()?;
+    }
     drop(stdout);
     drop(_raw);
     if detached.load(Ordering::Relaxed) {
@@ -1213,7 +1226,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::find_detach;
+    use super::{ATTACH_RESET, find_detach};
+
+    #[test]
+    fn attach_reset_leaves_alternate_screens_and_restores_defaults() {
+        assert!(ATTACH_RESET.windows(8).any(|w| w == b"\x1b[?1049l"));
+        assert!(ATTACH_RESET.windows(8).any(|w| w == b"\x1b[?1047l"));
+        assert!(ATTACH_RESET.ends_with(b"\r\n"));
+    }
 
     #[test]
     fn detach_chord_is_found_in_keyboard_encodings() {
