@@ -21,6 +21,7 @@ const CLOSE: u8 = 2;
 const RESIZE: u8 = 3;
 const FOCUS: u8 = 4;
 const FACTS: u8 = 5;
+const AUTOMATIC_INPUT: u8 = 6;
 struct Gate {
     credit: Mutex<usize>,
     changed: Condvar,
@@ -273,7 +274,7 @@ impl Connection {
             return Ok(());
         };
         match kind {
-            DATA => self.core.link.input(ch, p),
+            DATA | AUTOMATIC_INPUT => self.core.link.input(ch, p),
             CREDIT => {
                 ensure!(p.len() == 4, "bad CREDIT");
                 g.add(u32::from_le_bytes(p.try_into().unwrap()) as usize);
