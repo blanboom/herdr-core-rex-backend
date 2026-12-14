@@ -957,9 +957,16 @@ impl Inner {
     /// `block_of`, a pending id already names a terminal for parent metadata.
     fn terminal_key(s: &State, address: &str) -> Option<String> {
         let named = || {
-            s.terminals.iter().find_map(|(key, record)| {
-                (record["name"].as_str() == Some(address)).then(|| key.clone())
-            })
+            s.terminals
+                .iter()
+                .filter(|(_, record)| record["name"].as_str() == Some(address))
+                .max_by_key(|(_, record)| {
+                    (
+                        record["state"] == "live",
+                        record["created_ms"].as_u64().unwrap_or(0),
+                    )
+                })
+                .map(|(key, _)| key.clone())
         };
         let key = if s.terminals.contains_key(address) {
             address.to_owned()
