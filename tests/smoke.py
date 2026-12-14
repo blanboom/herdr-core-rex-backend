@@ -150,6 +150,12 @@ class SmokeTest(unittest.TestCase):
                 self.assertNotEqual(unnamed_a["address"], unnamed_b["address"])
                 self.assertIsNone(unnamed_a["name"])
                 self.assertIsNone(unnamed_b["name"])
+                duplicate = hc("run", "--bg", "--name", "interactive", check=False)
+                self.assertNotEqual(duplicate.returncode, 0)
+                self.assertIn("name_taken", (duplicate.stdout + duplicate.stderr).decode())
+                invalid = hc("run", "--name", "r999", check=False)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn("invalid_params", (invalid.stdout + invalid.stderr).decode())
 
                 framed = Framed([str(HC), "connect"], env)
                 self.assertEqual(framed.hello["backend"], "rex")

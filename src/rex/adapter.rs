@@ -148,6 +148,25 @@ fn output_tail(text: String, address: &str) -> String {
     )
 }
 
+/// Stock hc's terminal-name rules, plus the decimal `rNN` ids this bridge hands out.
+fn check_terminal_name(name: &str) -> Result<()> {
+    let allowed =
+        |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.');
+    let starts = name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let id_shaped = name
+        .strip_prefix('r')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    if !starts || name.len() > 32 || !name.chars().all(allowed) || id_shaped {
+        return Err(rpc(
+            "invalid_params",
+            format!(
+                "bad name {name:?}: use 1-32 of a-z 0-9 - _ . starting with a letter or digit, not shaped like an id (r7)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A terminal `terminal.run` asked for, before Rex has a block for it.
 struct PendingRun {
     spec: Pending,
@@ -1297,6 +1316,9 @@ impl Inner {
             }
         }
         let explicit_name = p["name"].as_str().filter(|name| !name.is_empty());
+        if let Some(name) = explicit_name {
+            check_terminal_name(name)?;
+        }
         let label = explicit_name.unwrap_or(&program_label).to_owned();
         let labels = p["labels"].as_object().cloned().unwrap_or_default();
         let mut s = self.lock();
