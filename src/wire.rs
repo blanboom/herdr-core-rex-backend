@@ -147,7 +147,13 @@ impl Connection {
                 if !self.framed {
                     return self.reply(
                         id,
-                        Err(anyhow::anyhow!("terminal.attach requires framed mode")),
+                        Err(anyhow::Error::new(RpcError(json!({
+                            "message": "attach needs a framed connection",
+                            "data": {
+                                "kind": "needs_framed",
+                                "hint": "send hello with framed: true first, or use `hc attach`",
+                            },
+                        })))),
                     );
                 }
                 let cols = p["cols"].as_u64().unwrap_or(80);
