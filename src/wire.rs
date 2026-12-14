@@ -298,8 +298,20 @@ impl Connection {
     }
     fn shutdown(&self, close_link: bool) {
         self.closed.store(true, Ordering::Relaxed);
-        for g in self.channels.lock().unwrap().values() {
-            g.close();
+        let channels: Vec<(u32, Arc<Gate>)> = self
+            .channels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(channel, g)| (*channel, g.clone()))
+            .collect();
+        for (_, gate) in &channels {
+            gate.close();
+        }
+        // A stream with no output left to wake it must still stop its Rex data
+        // connection when the hc client disappears without CLOSE.
+        for (channel, _) in channels {
+            self.core.link.detach(channel);
         }
         if close_link {
             self.core.link.close();
