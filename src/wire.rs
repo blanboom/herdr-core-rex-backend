@@ -59,7 +59,7 @@ struct Connection {
     core: Arc<Core>,
     hello: Value,
     framed: bool,
-    out: Mutex<io::Stdout>,
+    out: Mutex<Box<dyn Write + Send>>,
     channels: Mutex<HashMap<u32, Arc<Gate>>>,
     closed: AtomicBool,
     calls: AtomicUsize,
@@ -106,23 +106,24 @@ impl Connection {
         }
         match method {
             "hello" => self.reply(id, Ok(self.hello.clone())),
-            "events.subscribe" => {
-                if !self.framed {
-                    return self.reply(
-                        id,
-                        Err(anyhow::anyhow!("events.subscribe requires framed mode")),
-                    );
-                }
-                match self.core.link.subscribe() {
-                    Ok((ch, rx, snapshot)) => {
+            "events.subscribe" => match self.core.link.subscribe() {
+                Ok((ch, rx, mut snapshot)) => {
+                    let framed = self.framed;
+                    if framed {
                         let gate = self.channel(ch);
                         self.reply(id, Ok(snapshot))?;
                         self.stream(ch, rx, gate, false);
-                        Ok(())
+                    } else {
+                        if let Some(object) = snapshot.as_object_mut() {
+                            object.remove("channel");
+                        }
+                        self.reply(id, Ok(snapshot))?;
+                        self.plain_stream(rx);
                     }
-                    Err(e) => self.reply(id, Err(e)),
+                    Ok(())
                 }
-            }
+                Err(e) => self.reply(id, Err(e)),
+            },
             "terminal.attach" => {
                 if !self.framed {
                     return self.reply(
@@ -158,6 +159,23 @@ impl Connection {
             _ => self.reply(id, self.core.call(method, p.clone())),
         }
     }
+    /// Plain-mode events are ordinary JSON lines on the same connection,
+    /// exactly as stock hc's `events` command expects them.
+    fn plain_stream(self: &Arc<Self>, rx: async_channel::Receiver<Stream>) {
+        let this = self.clone();
+        std::thread::spawn(move || {
+            while let Ok(Stream::Data(bytes)) = rx.recv_blocking() {
+                let write = {
+                    let mut out = this.out.lock().unwrap();
+                    out.write_all(&bytes).and_then(|()| out.flush())
+                };
+                if write.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     fn channel(&self, ch: u32) -> Arc<Gate> {
         let g = Arc::new(Gate::new());
         self.channels.lock().unwrap().insert(ch, g.clone());
@@ -174,11 +192,7 @@ impl Connection {
         std::thread::spawn(move || {
             let mut filter = OutputFilter::default();
             let run = || -> Result<()> {
-                loop {
-                    let item = match rx.recv_blocking() {
-                        Ok(s) => s,
-                        Err(_) => break,
-                    };
+                while let Ok(item) = rx.recv_blocking() {
                     let bytes = match item {
                         Stream::Snapshot(b) => filter.feed(&snapshot_vt(&b)?),
                         Stream::Data(b) => {
@@ -253,12 +267,14 @@ impl Connection {
         }
         Ok(())
     }
-    fn shutdown(&self) {
+    fn shutdown(&self, close_link: bool) {
         self.closed.store(true, Ordering::Relaxed);
         for g in self.channels.lock().unwrap().values() {
             g.close();
         }
-        self.core.link.close();
+        if close_link {
+            self.core.link.close();
+        }
     }
 }
 pub fn read_frame(r: &mut impl Read) -> Result<Option<(u32, u8, Vec<u8>)>> {
@@ -278,7 +294,24 @@ pub fn read_frame(r: &mut impl Read) -> Result<Option<(u32, u8, Vec<u8>)>> {
     )))
 }
 pub fn serve(core: Arc<Core>, hello: Value) -> Result<()> {
-    let mut input = io::BufReader::new(io::stdin());
+    serve_io(core, hello, io::stdin(), io::stdout(), true)
+}
+
+/// Serves one hc protocol connection. `close_link` is for the one-shot
+/// stdin/stdout mode; socket servers pass false so one client cannot close
+/// the shared Rex backend for every other client.
+pub fn serve_io<R, W>(
+    core: Arc<Core>,
+    hello: Value,
+    input: R,
+    output: W,
+    close_link: bool,
+) -> Result<()>
+where
+    R: Read,
+    W: Write + Send + 'static,
+{
+    let mut input = io::BufReader::new(input);
     let mut line = String::new();
     input
         .by_ref()
@@ -286,19 +319,22 @@ pub fn serve(core: Arc<Core>, hello: Value) -> Result<()> {
         .read_line(&mut line)?;
     ensure!(line.len() <= MAX_PAYLOAD, "hello too large");
     let req: Value = serde_json::from_str(&line)?;
-    ensure!(req["method"] == "hello", "hello must be first");
-    let framed = req["params"]["framed"] == true;
+    // `hc connect`/apps negotiate with hello; short-lived `hc` commands send
+    // their one plain JSON-RPC call immediately without one.
+    let first_is_hello = req["method"] == "hello";
+    let framed = first_is_hello && req["params"]["framed"] == true;
     let this = Arc::new(Connection {
         core,
         hello,
         framed: false,
-        out: Mutex::new(io::stdout()),
+        out: Mutex::new(Box::new(output)),
         channels: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
     });
     this.call(req)?;
-    // Handshake has been sent as one JSON line. All later bytes use the negotiated mode.
+    // The first reply is always one JSON line. Only a framed hello changes
+    // what later bytes mean.
     let mut this = Arc::try_unwrap(this).ok().unwrap();
     this.framed = framed;
     let this = Arc::new(this);
@@ -367,7 +403,7 @@ pub fn serve(core: Arc<Core>, hello: Value) -> Result<()> {
     };
     let mut run = run;
     let result = run();
-    this.shutdown();
+    this.shutdown(close_link);
     result
 }
 

@@ -166,6 +166,23 @@ struct Inner {
     inputs: Mutex<mpsc::Sender<Input>>,
 }
 
+fn openrpc() -> Value {
+    let mut schema: Value = serde_json::from_str(include_str!("../../schema/hc.openrpc.json"))
+        .expect("bundled OpenRPC schema is valid JSON");
+    let mut supported: Vec<&str> = hc::USES.to_vec();
+    supported.push("hello");
+    if let Some(methods) = schema["methods"].as_array_mut() {
+        methods.retain(|method| {
+            method["name"]
+                .as_str()
+                .is_some_and(|name| supported.contains(&name))
+        });
+    }
+    schema["info"]["version"] = hc::VERSION.into();
+    schema["info"]["description"] = "Terminal runtime API backed by Rex. JSON-RPC 2.0, one message per line on the hc socket (or framed after `hello`). Protocol generation 1. Errors carry a stable `data.kind`.".into();
+    schema
+}
+
 pub struct RexLink {
     home: Arc<Inner>,
     hosts: Arc<Hosts>,
@@ -524,8 +541,19 @@ impl Inner {
         if s.pending.contains_key(address) {
             return None;
         }
-        let block = s.aliases.rex(address);
-        s.terminals.contains_key(block).then(|| block.to_owned())
+        let named = || {
+            s.terminals.iter().find_map(|(key, record)| {
+                (record["name"].as_str() == Some(address)).then(|| key.clone())
+            })
+        };
+        let block = if s.terminals.contains_key(address) {
+            address.to_owned()
+        } else if let Some(key) = named() {
+            key
+        } else {
+            s.aliases.rex(address).to_owned()
+        };
+        s.terminals.contains_key(&block).then(|| block.to_owned())
     }
 
     fn fresh_record(
@@ -656,17 +684,35 @@ impl Inner {
             Self::emit_status(&mut s, block);
         }
         if let Some(p) = &process {
-            let t = s.terminals.get_mut(block).unwrap();
-            if let Some(pid) = p.pointer("/child/pid") {
-                t["pid"] = pid.clone();
+            {
+                let t = s.terminals.get_mut(block).unwrap();
+                if let Some(pid) = p.pointer("/child/pid") {
+                    t["pid"] = pid.clone();
+                }
+                if let Some(cwd) = p.pointer("/child/cwd").and_then(Value::as_str) {
+                    t["cwd"] = cwd.into();
+                }
+                if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
+                    let fg = foreground(f);
+                    t["foreground"] = fg.clone();
+                    Self::emit_terminal(&mut s, "foreground", &address, fg);
+                }
             }
-            if let Some(cwd) = p.pointer("/child/cwd").and_then(Value::as_str) {
-                t["cwd"] = cwd.into();
-            }
-            if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
-                let fg = foreground(f);
-                t["foreground"] = fg.clone();
-                Self::emit_terminal(&mut s, "foreground", &address, fg);
+            if p.get("child").is_none_or(|child| child.is_null())
+                && let Some(exit) = p.get("last_exit").filter(|exit| exit.is_object())
+            {
+                let data = json!({
+                    "reason": "exited",
+                    "exit_code": exit["exit_code"],
+                    "signal": null,
+                    "finished_ms": now_ms(),
+                });
+                let t = s.terminals.get_mut(block).unwrap();
+                for k in ["reason", "exit_code", "signal", "finished_ms"] {
+                    t[k] = data[k].clone();
+                }
+                t["state"] = "finished".into();
+                Self::emit_terminal(&mut s, "finished", &address, data);
             }
         }
         if let Some(size) = &size {
@@ -951,8 +997,23 @@ impl Inner {
     /// The block for an address, making a terminal `terminal.run` asked for
     /// if its document hasn't placed it in time.
     fn materialize(&self, address: &str) -> Result<(String, String)> {
-        let deadline = Instant::now() + PLACE_WAIT;
+        self.materialize_after(address, PLACE_WAIT)
+    }
+
+    /// `grace` is the layout system's chance to place a terminal before it
+    /// becomes a detached Rex block. `hc run` without --bg has no such viewer
+    /// and passes zero so quick commands start immediately.
+    fn materialize_after(&self, address: &str, grace: Duration) -> Result<(String, String)> {
+        let deadline = Instant::now() + grace;
         let mut s = self.lock();
+        let canonical = s
+            .terminals
+            .iter()
+            .find_map(|(key, record)| {
+                (record["name"].as_str() == Some(address)).then(|| key.clone())
+            })
+            .unwrap_or_else(|| address.to_owned());
+        let address = canonical.as_str();
         loop {
             if let Some(block) = Self::block_of(&s, address) {
                 let session = s
@@ -1064,15 +1125,46 @@ impl Inner {
             .collect();
         let cwd = p["cwd"].as_str().unwrap_or_default();
         let mut options = json!({ "cwd": cwd });
-        if !argv.is_empty() {
+        if let Some(line) = p["line"].as_str().filter(|line| !line.is_empty()) {
+            options["command"] = if cfg!(windows) {
+                json!(["cmd.exe", "/d", "/s", "/c", line])
+            } else {
+                json!(["/bin/sh", "-c", line])
+            };
+        } else if !argv.is_empty() {
             options["command"] = json!(argv);
         }
-        let label = argv.first().map_or_else(
+        if let Some(env) = p["env"].as_object().filter(|env| !env.is_empty()) {
+            options["env"] = Value::Object(env.clone());
+        }
+        if let Some(size) = p.get("size").filter(|size| size.is_object()) {
+            let cols = size["cols"].as_u64().unwrap_or(200);
+            let rows = size["rows"].as_u64().unwrap_or(120);
+            options["size"] = json!({ "columns": cols, "rows": rows });
+        }
+        // herdr-core terminals stay inspectable after their program exits;
+        // Rex otherwise removes quick commands before hc can read them.
+        options["exit"] = json!({ "on_completion": false });
+        let program_label = argv.first().map_or_else(
             || "shell".to_owned(),
             |a| a.rsplit('/').next().unwrap_or(a).to_owned(),
         );
+        let label = p["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&program_label)
+            .to_owned();
         let labels = p["labels"].as_object().cloned().unwrap_or_default();
         let mut s = self.lock();
+        if s.terminals
+            .values()
+            .any(|t| t["state"] == "live" && t["name"].as_str() == Some(label.as_str()))
+        {
+            return Err(rpc(
+                "conflict",
+                format!("a live terminal is already named {label}"),
+            ));
+        }
         s.next_pending += 1;
         let address = format!("r{}", s.next_pending);
         let record = Self::fresh_record(&address, &json!(label), labels.clone(), &argv, cwd);
@@ -1091,11 +1183,21 @@ impl Inner {
         // CLI callers may never open a viewer or write a layout. After the same
         // placement grace as attach(), start their process detached in Rex.
         let worker = self.clone();
+        let worker_address = address.clone();
         std::thread::spawn(move || {
-            if let Err(e) = worker.materialize(&address) {
-                tracing::debug!("background terminal {address}: {e:#}");
+            if let Err(e) = worker.materialize(&worker_address) {
+                tracing::debug!("background terminal {worker_address}: {e:#}");
             }
         });
+        if p["wait"] == true {
+            self.materialize_after(&address, Duration::ZERO)?;
+            let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
+            let wait = self.wait_for(&address, None, None, timeout)?;
+            let mut out = self.record(&address)?;
+            out["wait"] = wait;
+            out["output"] = self.read(&json!({ "terminal": address }))?["text"].clone();
+            return Ok(out);
+        }
         Ok(record)
     }
 
@@ -1188,6 +1290,274 @@ impl Inner {
         let lines: Vec<&str> = text.lines().collect();
         let tail = lines[lines.len().saturating_sub(want)..].join("\n");
         Ok(json!({ "text": tail, "complete": out.get("id").is_none(), "how": "history" }))
+    }
+
+    /// Remove a finished terminal from Herdr's registry. Rex owns live ones;
+    /// `terminal.kill` is how they end.
+    fn rm(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let mut s = self.lock();
+        let key = Self::block_of(&s, address).unwrap_or_else(|| address.to_owned());
+        let Some(record) = s.terminals.get(&key) else {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        };
+        if record["state"] == "live" {
+            return Err(rpc("conflict", format!("{address} is live; kill it first")));
+        }
+        let removed = record["address"].as_str().unwrap_or(address).to_owned();
+        let backing = s
+            .sessions
+            .get(&key)
+            .map(|session| (session.clone(), key.clone()));
+        s.terminals.remove(&key);
+        Self::emit_terminal(&mut s, "removed", &removed, json!({}));
+        drop(s);
+        if let Some((session, block)) = backing {
+            let _ = self.call(
+                "block.close",
+                json!({ "session_id": session, "block_id": block }),
+            );
+        }
+        Ok(json!({ "removed": removed }))
+    }
+
+    fn status_of(&self, address: &str) -> (Option<String>, u64, bool, Option<i64>, bool) {
+        let Ok(record) = self.record(address) else {
+            return (None, 0, false, None, false);
+        };
+        (
+            record["status"]["state"].as_str().map(str::to_owned),
+            record["turn"].as_u64().unwrap_or(0),
+            record["state"] == "finished",
+            record["exit_code"].as_i64(),
+            record["reported"] == true,
+        )
+    }
+
+    /// Poll Rex state for herdr-core's wait shape. Rex already reports program
+    /// status transitions; this only has to notice them for one caller.
+    fn wait_for(
+        &self,
+        address: &str,
+        output: Option<&str>,
+        after_turn: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        let mut saw_working = false;
+        loop {
+            let (status, turn, finished, exit_code, reported) = self.status_of(address);
+            if finished {
+                return Ok(json!({
+                    "terminal": address, "ended": true, "reason": "exit",
+                    "status": status, "turn": turn, "exit_code": exit_code,
+                    "signal": null, "children": []
+                }));
+            }
+            if !reported {
+                // herdr-core treats a program that never reports OSC 7501 as
+                // working until it exits; only output/timeout can end its wait.
+            } else if status.as_deref() == Some("working") {
+                saw_working = true;
+            } else if saw_working || after_turn.is_none_or(|before| turn > before) {
+                return Ok(json!({
+                    "terminal": address, "ended": true, "reason": "status",
+                    "status": status, "turn": turn, "exit_code": null,
+                    "signal": null, "children": []
+                }));
+            }
+            if let Some(want) = output {
+                let text = self
+                    .read(&json!({ "terminal": address }))
+                    .ok()
+                    .and_then(|r| r["text"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if text.contains(want) {
+                    let (_, turn, _, _, _) = self.status_of(address);
+                    return Ok(json!({
+                        "terminal": address, "ended": true, "reason": "output",
+                        "status": status, "turn": turn, "exit_code": null,
+                        "signal": null, "children": []
+                    }));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(json!({
+                    "terminal": address, "ended": false, "reason": "timeout",
+                    "status": status, "turn": turn, "exit_code": null,
+                    "signal": null, "children": []
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn send_hc(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let text = p["text"].as_str().unwrap_or_default();
+        let (status, turn, finished, _, _) = self.status_of(address);
+        if finished {
+            return Err(rpc("conflict", format!("{address} has finished")));
+        }
+        if let Some(only) = p["if"].as_str() {
+            let matches = match only {
+                "working" => status.as_deref() == Some("working"),
+                _ => status.as_deref() != Some("working"),
+            };
+            if !matches {
+                return Ok(json!({ "status": status, "turn": turn, "started": null }));
+            }
+        }
+        if matches!(status.as_deref(), Some("blocked" | "error")) && p["force"] != true {
+            return Err(rpc(
+                "conflict",
+                format!(
+                    "{address} is {}; use force to type anyway",
+                    status.as_deref().unwrap_or("busy")
+                ),
+            ));
+        }
+        let (session, block) = self.materialize(address)?;
+        self.terminal(&session, &block, "write", json!({ "data": text }))
+            .map_err(|e| translate("terminal.send", &e))?;
+        // A paste and its Enter are separate keystrokes in a real terminal.
+        std::thread::sleep(Duration::from_millis(200));
+        self.terminal(&session, &block, "write", json!({ "data": "\r" }))
+            .map_err(|e| translate("terminal.send", &e))?;
+        let wait = if p["wait"] == true {
+            let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
+            Some(self.wait_for(address, None, Some(turn), timeout)?)
+        } else {
+            None
+        };
+        let (now_status, now_turn, _, _, _) = self.status_of(address);
+        let mut out = json!({ "status": now_status, "turn": now_turn, "started": null });
+        if let Some(wait) = wait {
+            out["wait"] = wait;
+        }
+        Ok(out)
+    }
+
+    fn key_bytes(spec: &str) -> Result<Vec<u8>> {
+        let lower = spec.to_ascii_lowercase();
+        let mut parts: Vec<&str> = lower.split('+').collect();
+        let name = parts
+            .pop()
+            .filter(|part| !part.is_empty())
+            .ok_or_else(|| rpc("invalid_params", format!("unknown key {spec:?}")))?;
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        for part in parts {
+            match part {
+                "ctrl" | "control" => ctrl = true,
+                "alt" | "meta" | "opt" => alt = true,
+                "shift" => shift = true,
+                _ => return Err(rpc("invalid_params", format!("unknown key {spec:?}"))),
+            }
+        }
+        let mut bytes = match name {
+            "enter" | "return" => b"\r".to_vec(),
+            "esc" | "escape" => b"\x1b".to_vec(),
+            "tab" => b"\t".to_vec(),
+            "backspace" => b"\x7f".to_vec(),
+            "space" => b" ".to_vec(),
+            "up" => b"\x1b[A".to_vec(),
+            "down" => b"\x1b[B".to_vec(),
+            "right" => b"\x1b[C".to_vec(),
+            "left" => b"\x1b[D".to_vec(),
+            "home" => b"\x1b[H".to_vec(),
+            "end" => b"\x1b[F".to_vec(),
+            "delete" | "del" => b"\x1b[3~".to_vec(),
+            "insert" => b"\x1b[2~".to_vec(),
+            "pageup" | "pgup" => b"\x1b[5~".to_vec(),
+            "pagedown" | "pgdn" => b"\x1b[6~".to_vec(),
+            "f1" => b"\x1bOP".to_vec(),
+            "f2" => b"\x1bOQ".to_vec(),
+            "f3" => b"\x1bOR".to_vec(),
+            "f4" => b"\x1bOS".to_vec(),
+            "f5" => b"\x1b[15~".to_vec(),
+            "f6" => b"\x1b[17~".to_vec(),
+            "f7" => b"\x1b[18~".to_vec(),
+            "f8" => b"\x1b[19~".to_vec(),
+            "f9" => b"\x1b[20~".to_vec(),
+            "f10" => b"\x1b[21~".to_vec(),
+            "f11" => b"\x1b[23~".to_vec(),
+            "f12" => b"\x1b[24~".to_vec(),
+            _ if name.chars().count() == 1 => {
+                let c = name.chars().next().unwrap();
+                let c = if shift { c.to_ascii_uppercase() } else { c };
+                if ctrl && c.is_ascii_lowercase() {
+                    vec![(c as u8) - b'a' + 1]
+                } else {
+                    c.to_string().into_bytes()
+                }
+            }
+            _ => return Err(rpc("invalid_params", format!("unknown key {spec:?}"))),
+        };
+        if alt {
+            bytes.insert(0, 0x1b);
+        }
+        Ok(bytes)
+    }
+
+    fn keys(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let (session, block) = self.materialize(address)?;
+        for key in p["keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let bytes = Self::key_bytes(key)?;
+            self.terminal(
+                &session,
+                &block,
+                "write",
+                json!({ "data": String::from_utf8_lossy(&bytes) }),
+            )
+            .map_err(|e| translate("terminal.keys", &e))?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (status, turn, _, _, _) = self.status_of(address);
+        Ok(json!({ "status": status, "turn": turn }))
+    }
+
+    fn interrupt(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let reported = self
+            .record(address)
+            .ok()
+            .is_some_and(|r| r["reported"] == true);
+        let key = if reported { "esc" } else { "ctrl+c" };
+        self.keys(&json!({ "terminal": address, "keys": [key] }))?;
+        let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(10.0));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (status, _, finished, _, _) = self.status_of(address);
+            if finished {
+                return Ok(json!({ "outcome": "exited", "key": key }));
+            }
+            if reported && status.as_deref() != Some("working") {
+                return Ok(json!({ "outcome": "stopped", "key": key }));
+            }
+            if Instant::now() >= deadline {
+                return Ok(
+                    json!({ "outcome": if reported { "still_working" } else { "unknown" }, "key": key }),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_hc(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        if address.is_empty() {
+            return Err(rpc("invalid_params", "terminal.wait needs a terminal"));
+        }
+        let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
+        self.wait_for(address, p["output"].as_str(), None, timeout)
     }
 
     // ---- the layout document ----------------------------------------------
@@ -1558,15 +1928,21 @@ struct Host {
 fn endpoint_candidates(endpoint: &str) -> Vec<String> {
     let endpoint = endpoint.trim();
     if endpoint.contains("://") {
-        vec![endpoint.to_owned()]
-    } else if endpoint
+        return vec![endpoint.to_owned()];
+    }
+    // In hc syntax a bare target or host:port is an SSH destination. Keep the
+    // direct Rex listener forms as fallbacks for people who use Rex's shorter
+    // host syntax; ws://, wss:// and ssh:// remain explicit.
+    let mut out = vec![format!("ssh://{endpoint}")];
+    if endpoint
         .rsplit_once(':')
         .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
     {
-        vec![format!("ws://{endpoint}"), format!("wss://{endpoint}")]
+        out.extend([format!("ws://{endpoint}"), format!("wss://{endpoint}")]);
     } else {
-        vec![format!("wss://{endpoint}")]
+        out.push(format!("wss://{endpoint}"));
     }
+    out
 }
 
 /// What to call a server added by address: its host's first name, or its IP.
@@ -1781,7 +2157,7 @@ impl Hosts {
         if target.is_empty() {
             return Err(rpc(
                 "bad_request",
-                "Give the Rex server's address: a tailnet name, host:port, or a ws:// or wss:// origin",
+                "Give the machine as an SSH target, or a Rex server address: ssh://, ws:// or wss://",
             ));
         }
         let label = name
@@ -1874,9 +2250,43 @@ impl Link for RexLink {
             "terminal.run" => self.on(&params)?.run(&params),
             "terminal.list" => {
                 let all = params["all"].as_bool().unwrap_or(false);
-                Ok(
-                    json!({ "terminals": self.servers().iter().flat_map(|s| s.records(all)).collect::<Vec<_>>() }),
-                )
+                let servers = if let Some(machine) = params["on"].as_str().filter(|m| !m.is_empty())
+                {
+                    vec![self.hosts.inner(machine)?]
+                } else {
+                    self.servers()
+                };
+                let wanted = params["labels"].as_object().cloned().unwrap_or_default();
+                let matches = |record: &Value| {
+                    wanted.iter().all(|(key, value)| {
+                        value.as_str().unwrap_or_default().is_empty()
+                            || record["labels"][key] == *value
+                    })
+                };
+                let terminals: Vec<Value> = servers
+                    .iter()
+                    .flat_map(|s| s.records(all))
+                    .filter(|record| matches(record))
+                    .collect();
+                let hidden_finished = if all {
+                    0
+                } else {
+                    servers
+                        .iter()
+                        .flat_map(|s| s.records(true))
+                        .filter(|record| record["state"] == "finished" && matches(record))
+                        .count()
+                };
+                let machines = if params["on"].as_str().is_some_and(|m| !m.is_empty()) {
+                    Vec::new()
+                } else {
+                    self.hosts.list(&self.home)
+                };
+                Ok(json!({
+                    "terminals": terminals,
+                    "hidden_finished": hidden_finished,
+                    "machines": machines,
+                }))
             }
             // Rex keeps every terminal until it's closed: keep changes nothing.
             "terminal.get" | "terminal.keep" => {
@@ -1893,12 +2303,22 @@ impl Link for RexLink {
                 params["terminal"] = local.into();
                 server.label(&params)
             }
-            "terminal.read" => {
+            "terminal.read" | "terminal.send" | "terminal.keys" | "terminal.interrupt"
+            | "terminal.wait" | "terminal.rm" => {
                 let (server, local) = self.route(address)?;
                 let mut params = params.clone();
                 params["terminal"] = local.into();
-                server.read(&params)
+                match method {
+                    "terminal.read" => server.read(&params),
+                    "terminal.send" => server.send_hc(&params),
+                    "terminal.keys" => server.keys(&params),
+                    "terminal.interrupt" => server.interrupt(&params),
+                    "terminal.wait" => server.wait_hc(&params),
+                    _ => server.rm(&params),
+                }
             }
+            "templates.list" => Ok(json!({ "templates": [] })),
+            "rpc.discover" => Ok(openrpc()),
             "doc.get" => Ok(self.on(&params)?.doc_get()),
             "doc.set" => self.on(&params)?.doc_set(&params),
             "machine.list" => Ok(json!({ "machines": self.hosts.list(&self.home) })),
@@ -1921,9 +2341,28 @@ impl Link for RexLink {
                     .call("server.version", json!({}))
                     .ok()
                     .and_then(|v| v["rex_version"].as_str().map(|v| format!("rex {v}")));
-                Ok(
-                    json!({ "version": version, "installed_by": "rex", "backend": "rex", "endpoint": self.home.endpoint.origin }),
-                )
+                let terminals: Vec<Value> = self
+                    .servers()
+                    .iter()
+                    .flat_map(|s| s.records(true))
+                    .collect();
+                let live = terminals.iter().filter(|t| t["state"] == "live").count();
+                let finished = terminals.len().saturating_sub(live);
+                Ok(json!({
+                    "core": { "id": "rex", "name": "Rex" },
+                    "version": version,
+                    "pid": std::process::id(),
+                    "uptime_ms": 0,
+                    "holder": null,
+                    "holders": [],
+                    "live": live,
+                    "finished": finished,
+                    "installed_by": "rex",
+                    "keeps_running_after_logout": null,
+                    "logout_linger_user": null,
+                    "backend": "rex",
+                    "endpoint": self.home.endpoint.origin,
+                }))
             }
             other => Err(rpc(
                 "unsupported",

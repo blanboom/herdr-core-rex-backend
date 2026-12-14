@@ -1,145 +1,191 @@
-# Rex servers for Herdr
+# herdr-rex-bridge
 
-A Rex section in Herdr's sidebar. Each server has a connection indicator,
-collapsible space list, and a **+** action for creating a space. Selecting a
-space opens its Rex terminals in Herdr's normal tabs and panes.
+A herdr-core-compatible endpoint backed by Rex.
 
-![Rex servers in Herdr's sidebar](preview.png)
+The repository now provides two cooperating pieces:
 
-The package includes two sidebar views and the external bridge that connects
-Herdr's existing machine protocol to Rex. It works with stock Herdr and keeps
-local/SSH machines in Spaces while Rex servers appear in their own section.
+- `hc`, a command with stock herdr-core `hc` syntax. It is the interface used by
+  people and third-party tools.
+- `herdr-rex-bridge serve`, the endpoint process normally started automatically
+  by that `hc` command. It listens where stock herdr-core listens and translates
+  the herdr-core protocol to Rex.
 
-## What it does
-
-- Lists multiple Rex servers with the same compact header and avatar-row style
-  as Herdr's machine groups.
-- Shows connected, connecting and unavailable states; remembers folded servers.
-- Selects spaces on click, opens their normal context menu on right-click, and
-  creates a space with a connected server's **+** action.
-- Follows Herdr's theme and adapts to a narrow sidebar.
-- Keeps ordinary Spaces features—local/SSH machines, repo information, worktree
-  grouping, menus and ordering—in a separate Spaces view.
-- Uses Rex sessions, windows and terminal blocks as Herdr spaces, tabs and panes.
-  Layout changes are shared with other Rex clients.
-- Preserves native terminal output, input, resize, focus and reconnect repaint.
-- Keeps Herdr mod panes anchored beside Rex terminals across server updates
-  and bridge reconnects, without creating extra Rex terminals.
-
-## Install with your agent
-
-Ask your agent to install this package into your existing sidebar and connect
-your Rex endpoint. [RECIPE.md](RECIPE.md) describes the complete setup and how
-to rebuild it from an empty folder. The agent should:
-
-1. Read the package and disclose the helper's program, file and network access.
-2. Build the bridge and put its executable at a stable absolute path.
-3. Register each endpoint with hc's existing machine transport.
-4. Copy both folders from `mods/`, preserving existing mods on name collisions.
-5. In your personal layout, point the Spaces block at `rex-bridge-spaces` and
-   add a `rex-bridge` block immediately beneath it in the same sidebar column.
-   Clone a shipped layout before changing it; keep your other panels and look.
-6. Run Herdr's checker on both mods and verify the live sidebar.
-
-The folders contain `mod.json` with `place: none`: the installing agent chooses
-where they fit. No layout is shipped and no custom key bindings are required.
-The shared provider list keeps Rex out of Spaces, so each server appears once.
-The sidebar itself neither installs programs nor connects new servers silently.
-
-## Build and connect manually
-
-Requires Rust, **Zig 0.16.0**, Clang/libclang, an installed herdr-core with `--via`
-support, and an existing Rex server that authorizes this machine.
-
-```sh
-git clone --recurse-submodules https://github.com/yycholla/herdr-rex-bridge.git
-cd herdr-rex-bridge
-cargo build --locked
-```
-
-Set `ZIG` to the Zig 0.16.0 executable if your default version differs. Register
-an endpoint with a unique lowercase machine name and the bridge's absolute path:
-
-```sh
-hc machine add --name workstation --via '/absolute/path/herdr-rex-bridge --server unix:///run/user/1000/rex/server.sock via'
-```
-
-For another server, use another name and its `wss://host:port` endpoint. `ws://`
-is also supported for listeners you intend to reach without TLS. Rex controls
-authorization. Register each endpoint once. Refresh the Rex section after adding
-a server, or let its 15-second connection refresh pick it up.
-
-The JavaScript views use the external executable only through the normal core
-registration. Keep the binary at that path. The bridge needs no GPUI or Herdr
-source tree at runtime. Do not change Herdr's backend or core setting.
-
-To remove a registration, use `hc machine rm <name>`. This disconnects the
-bridge without asking Rex to close its sessions. To remove the sidebar package,
-restore the Spaces block to `spaces` and remove the Rex block from your personal
-layout before deleting the two mod folders.
-
-## Package and data
+The result is one backend state shared by stock-style Herdr clients and Rex
+clients: sessions, windows, terminal blocks, layout, terminal contents, labels,
+status, and terminal input are backed by Rex rather than by a parallel Herdr
+core.
 
 ```text
-mods/rex-bridge/          Rex server and space sidebar
-mods/rex-bridge-spaces/   Spaces view that leaves Rex to its own section
-RECIPE.md                reconstruction and installation brief
-preview.png              actual isolated Herdr screenshot
-src/, crates/, vendor/   standalone bridge source and pinned Ghostty
+hc / herdr-app / other hc clients
+        |  herdr-core local protocol
+        v
+herdr-rex-bridge serve
+        |  Rex control/data protocol
+        v
+Rex server (local or remote machine)
 ```
 
-`rex-bridge` accepts optional `machine` props to show one registered server;
-by default it shows all Rex bridge servers. It shares their names under
-`rex-bridge.servers`; the Spaces view uses that list for filtering. Server folds
-are stored per mod copy. It reads live spaces and shared avatar colors from
-Herdr, and calls `hc machine ls --json` for connection details.
+Rex is authoritative. Terminals continue running in Rex when a client or the
+bridge disconnects, and Rex clients see the same objects that `hc` clients see.
 
-The bridge sends terminal input and layout commands to Rex, reads its sessions
-and terminal streams, and keeps endpoint-specific alias/layout metadata under
-`$XDG_STATE_HOME/herdr-rex-bridge`, otherwise `~/.local/state/herdr-rex-bridge`.
-`--state-dir` overrides that location. The Spaces view also performs the same
-repo reads and git commands as Herdr's standard Spaces mod. No account credentials
-are bundled, and the screenshot uses private test servers and synthetic data.
+## Install
 
-## Limits
+Requirements:
 
-- Linux is tested. macOS is untested; hc's `--via` transport currently rejects
-  Windows. The sidebar requires the bridge's supported Rex API revision 7.
-- Kitty images, remote file/git operations over the bridge, Rex floating layers,
-  non-terminal blocks and Lua client keys/actions are not implemented. Existing
-  Rex non-terminal blocks are preserved.
-- A Herdr mod in a Rex tab needs a terminal anchor. Use a local mod tab for a
-  standalone canvas; removing its anchor hides the mod.
-- Register one core connection per Rex endpoint. Multiple independent cores
-  writing the same bridge metadata are not supported.
-- Unsupported protocol operations return errors. The wire version denotes hc
-  compatibility; `bridge_version` identifies this program.
+- Rust stable
+- Zig 0.16, used to build the vendored libghostty-vt terminal parser
+- clang/libclang for bindgen
+- Rex 1.x (`rex` on `PATH` or at `~/.local/bin/rex` on Unix)
+- OpenSSH for `ssh:` machines (optional, but recommended)
 
-## Validate
+Build and install both executables:
+
+```sh
+git submodule update --init --depth 1
+cargo install --locked --path . --force
+```
+
+`cargo install` places `hc` and `herdr-rex-bridge` in Cargo's binary directory.
+If stock herdr-core is installed as another `hc`, put the desired implementation
+first in `PATH`. Herdr app accepts this binary because `hc --version` reports an
+`hc` version.
+
+## Use
+
+Use normal `hc` commands:
+
+```sh
+hc run -- make test
+hc ls
+hc send <terminal> 'git status'
+hc attach <terminal>
+hc read <terminal>
+hc wait <terminal>
+hc events
+```
+
+The first command starts `herdr-rex-bridge serve` when the endpoint is absent.
+The service discovers the standard Rex endpoint, starts Rex with
+`rex server start` when it is not running, and then listens at the standard
+herdr-core endpoint.
+
+Endpoint selection intentionally follows herdr-core: `HC_SOCKET` first, then
+configuration/session-specific runtime or state paths. Set `HC_SESSION` to keep
+an isolated endpoint. `REX_SERVER` or `--server` select a non-default Rex
+server.
+
+`server.status` reports `backend: "rex"` together with the selected Rex endpoint
+and ordinary-looking core fields. A client can therefore detect the Rex-backed
+implementation when it needs feature negotiation.
+
+## Remote Rex machines
+
+Machines are Rex endpoints. Examples:
+
+```sh
+hc machine add workstation
+hc machine add ssh://alice@example.com:2222
+hc machine add ssh://alice@example.com/run/user/1000/rex/server.sock
+hc machine add ws://rex.example.com:8080 --name rex-dev
+hc machine ls
+hc run --on workstation -- echo remote
+```
+
+Bare SSH names probe the usual remote Rex socket paths. If no server is running,
+the bridge attempts `rex server start` remotely (using `rex` from `PATH` or
+`~/.local/bin/rex` when present). On POSIX remote servers it then uses OpenSSH
+local forwarding to the remote Unix socket. Explicit Unix-socket SSH endpoints
+are supported the same way. WebSocket endpoints (`ws:` and `wss:`) connect
+directly.
+
+The older low-level bridge executable remains available for protocol work:
+
+```sh
+herdr-rex-bridge --server ssh://alice@example.com connect
+herdr-rex-bridge --server unix:///run/user/1000/rex/server.sock serve
+```
+
+The `via` mode is retained for compatibility with earlier versions of this
+repository; new installations should use the `hc` command and its automatic
+service instead.
+
+## herdr-app integration
+
+herdr-app talks to core through `hc connect` using framed herdr-core protocol.
+That path is implemented: after a framed `hello`, the service multiplexes Rex
+terminal data, input, resize, close, focus, and fact frames over one connection.
+Apps and stock-style clients therefore attach to the same live Rex terminal
+state instead of receiving a copied snapshot.
+
+Because terminals belong to Rex, closing herdr-app or this bridge does not close
+the programs. Reconnecting attaches to the same Rex blocks.
+
+## Compatibility scope
+
+Implemented Rex-backed behavior includes:
+
+- session, window, tab/pane-layout, and terminal discovery
+- terminal creation through `hc run` (foreground and background forms)
+- interactive framed attach and raw `connect` passthrough
+- terminal output/history rendering, send, keys, resize, interrupt, wait, kill,
+  remove, labels, and keep/record state where Rex can represent it
+- OSC 7501 status propagation, with Rex process exit mapped to finished state
+- plain and framed event streams, including an initial snapshot for app clients
+- local Unix sockets and Windows named pipes
+- SSH and WebSocket Rex machines
+- Rex autostart for local servers and best-effort SSH server startup
+- herdr-core endpoint discovery, including `HC_SESSION` and `HC_SOCKET`
+
+Herdr-specific operations that have no Rex equivalent fail explicitly instead of
+pretending to succeed. This currently includes host file transfer/editing,
+`machine.exec`, templates, direct machine update, `terminal.put`, and stock
+core-only server lifecycle operations such as replacing or restarting the shared
+endpoint. `terminal.keep` is exposed for syntax compatibility, but Rex already
+owns process persistence.
+
+This is not a reimplementation of every Rex UI feature. Rex objects and actions
+that have no herdr-core representation (for example floating layers, nonterminal
+blocks, Lua actions, or Kitty graphics passthrough) remain Rex-native. The bridge
+does not destroy them and Rex clients can continue to use them.
+
+## Platforms
+
+The implementation has platform-specific endpoint code for:
+
+- Linux and other Unix systems using Unix domain sockets
+- macOS using the Rex application support/runtime locations
+- Windows using named pipes
+
+Terminal command defaults and SSH path handling distinguish POSIX and Windows
+remote systems. Windows uses overlapped named-pipe IO and therefore supports
+simultaneous client input and server output.
+
+Linux is covered by unit tests and the end-to-end smoke test. The source also
+cross-checks for Windows (`x86_64-pc-windows-gnu`) and macOS
+(`aarch64-apple-darwin`) as part of development; native Windows/macOS behavior
+should be tested on those systems before packaging a release.
+
+## Validate a checkout
 
 ```sh
 cargo test --locked
 cargo build --locked
 python3 tests/smoke.py
-herdr-app check mods/rex-bridge
-herdr-app check mods/rex-bridge-spaces
 ```
 
-The real-server smoke test uses temporary Rex/core sessions and data. For a
-headless sidebar test and fresh screenshot, install Herdr's sandbox dependencies
-(Weston, Xwayland, uv and ImageMagick) and use a clean Herdr checkout/binary:
+To verify that a stock herdr-core binary can operate the Rex-backed endpoint,
+point `STOCK_HC` at it:
 
 ```sh
-HERDR_ORIGIN_WORKTREE=/path/to/herdr-app \
-HERDR_ORIGIN_BIN=/path/to/stock/herdr-app \
-python3 tests/mod_ui_smoke.py
+STOCK_HC=/path/to/herdr-core python3 tests/smoke.py
 ```
 
-Pass `CARGO_TARGET_DIR` if that checkout uses a shared build directory. The test
-starts two private Rex servers and a normal private core, checks separate groups,
-native terminal actions and narrow mode, saves `preview.png`, then stops only its
-own fixtures. `tests/ui_smoke.py` checks terminal splitting; the additional mod-pane
-regression test checks persistence across server updates and reconnects.
+The smoke test uses isolated `HC_SESSION`, XDG, `HC_SOCKET`, and
+`REX_RUNTIME_DIR` values. It does not touch a person's real Herdr, core, Rex, or
+running terminals.
 
-Verified against Herdr 0.1.10 (`07ba77e`), hc 0.1.14 and Rex API revision 7.
-Source attribution and the Apache-2.0 license are in NOTICE and LICENSE.
+## Legacy sidebar package
+
+`RECIPE.md`, `mods/`, `layouts/`, and the preview image document the earlier
+sidebar-oriented Rex integration experiment. They are retained as reference
+material, but they are not the primary integration mechanism described here.
