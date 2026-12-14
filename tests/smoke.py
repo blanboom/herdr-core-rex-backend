@@ -190,6 +190,8 @@ class SmokeTest(unittest.TestCase):
                 finally:
                     events.kill()
                     events.wait()
+                    events.stdout.close()
+                    events.stderr.close()
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)
@@ -222,6 +224,13 @@ class SmokeTest(unittest.TestCase):
                 invalid = hc("run", "--name", "t7", check=False)
                 self.assertNotEqual(invalid.returncode, 0)
                 self.assertIn("invalid_params", (invalid.stdout + invalid.stderr).decode())
+
+                hc_json("run", "--bg", "--name", "kill-ok", "bash")
+                hc_json("read", "kill-ok")
+                killed = hc_json("kill", "kill-ok")
+                self.assertEqual(killed["state"], "finished")
+                self.assertEqual(killed["reason"], "killed")
+                self.assertIn("address", killed)
 
                 pending = hc_json("run", "--bg", "--name", "pending-x", "bash")
                 hc_json("label", "pending-x", "pending.edit=yes")

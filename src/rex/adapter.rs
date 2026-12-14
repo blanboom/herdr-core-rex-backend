@@ -1887,31 +1887,55 @@ impl Inner {
     }
 
     fn kill(&self, address: &str) -> Result<Value> {
-        let found = {
+        let (public, pending, session_block) = {
             let mut s = self.lock();
-            if let Some(key) = Self::terminal_key(&s, address)
-                && s.pending.remove(&key).is_some()
-            {
+            let Some(key) = Self::terminal_key(&s, address) else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            let Some(record) = s.terminals.get(&key).cloned() else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            let public = Self::shown(&s, record);
+            let pending = s.pending.remove(&key).is_some();
+            if pending {
                 s.cancelling.insert(key.clone());
-                let terminal = s
-                    .terminals
-                    .remove(&key)
-                    .and_then(|record| record["address"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| address.to_owned());
+                s.terminals.remove(&key);
+                let terminal = public["address"].as_str().unwrap_or(address).to_owned();
                 Self::emit_terminal(&mut s, "removed", &terminal, json!({}));
-                return Ok(json!({}));
+                self.save(&s);
+                (public, true, None)
+            } else if public["state"] != "live" {
+                return Ok(public);
+            } else {
+                let backing = s
+                    .sessions
+                    .get(&key)
+                    .map(|session| (session.clone(), key.clone()));
+                (public, false, backing)
             }
-            Self::block_of(&s, address)
-                .and_then(|b| s.sessions.get(&b).map(|session| (session.clone(), b)))
         };
-        let (session, block) =
-            found.ok_or_else(|| rpc("not_found", format!("no terminal {address}")))?;
+        if pending {
+            let mut killed = public;
+            killed["state"] = "finished".into();
+            killed["reason"] = "killed".into();
+            killed["finished_ms"] = now_ms().into();
+            killed["foreground"] = Value::Null;
+            return Ok(killed);
+        }
+        let Some((session, block)) = session_block else {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        };
         self.call(
             "block.close",
             json!({ "session_id": session, "block_id": block }),
         )
         .map_err(|e| translate("block.close", &e))?;
-        Ok(json!({}))
+        let mut killed = public;
+        killed["state"] = "finished".into();
+        killed["reason"] = "killed".into();
+        killed["finished_ms"] = now_ms().into();
+        killed["foreground"] = Value::Null;
+        Ok(killed)
     }
 
     fn keep(&self, p: &Value) -> Result<Value> {
