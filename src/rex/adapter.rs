@@ -1508,7 +1508,7 @@ impl Inner {
             return Err(rpc("not_found", format!("no terminal {address}")));
         };
         if record["state"] == "live" {
-            return Err(rpc("conflict", format!("{address} is live; kill it first")));
+            return Err(rpc("live", format!("{address} is still running")));
         }
         let removed = record["address"].as_str().unwrap_or(address).to_owned();
         let backing = s
@@ -1716,6 +1716,10 @@ impl Inner {
 
     fn keys(&self, p: &Value) -> Result<Value> {
         let address = p["terminal"].as_str().unwrap_or_default();
+        let (_, _, finished, _, _) = self.status_of(address);
+        if finished {
+            return Err(rpc("finished", format!("{address} has finished")));
+        }
         let (session, block) = self.materialize(address)?;
         for key in p["keys"]
             .as_array()
@@ -1981,6 +1985,13 @@ impl Inner {
         rows: u16,
         observe: bool,
     ) -> Result<Attached> {
+        if self
+            .record(address)
+            .ok()
+            .is_some_and(|record| record["state"] == "finished")
+        {
+            return Err(rpc("finished", format!("{address} has finished")));
+        }
         let (session, block) = self.materialize(address)?;
         if !observe {
             let _ = self.call(

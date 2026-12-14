@@ -137,6 +137,12 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(failed.returncode, 7)
                 self.assertEqual(json.loads(failed.stdout)["wait"]["exit_code"], 7)
 
+                finished_keys = hc("keys", "echo-ok", "enter", check=False)
+                self.assertNotEqual(finished_keys.returncode, 0)
+                self.assertIn("finished", (finished_keys.stdout + finished_keys.stderr).decode())
+                finished_rm = hc("rm", "echo-ok", check=False)
+                self.assertEqual(finished_rm.returncode, 0, finished_rm.stderr.decode())
+
                 hc_json("run", "--bg", "--name", "interactive", "bash")
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
@@ -188,6 +194,9 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual((size["cols"], size["rows"]), (80, 24))
                 text = framed.call("terminal.read", {"terminal": "interactive"})["text"]
                 self.assertNotIn("observe-input-forbidden", text)
+                live_rm = hc("rm", "interactive", check=False)
+                self.assertNotEqual(live_rm.returncode, 0)
+                self.assertIn("live", (live_rm.stdout + live_rm.stderr).decode())
                 framed.close()
                 framed = None
 
