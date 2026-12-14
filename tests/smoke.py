@@ -151,6 +151,20 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("smoke-typed", plain_read.stdout.decode())
                 self.assertNotIn(b'"complete"', plain_read.stdout)
 
+                time.sleep(.5)
+                old_output = hc_json("wait", "interactive", "--output", "smoke-typed", "--timeout", "0.2")
+                self.assertEqual(old_output["ended"], False)
+                self.assertEqual(old_output["reason"], "timeout")
+                waiter = subprocess.Popen(
+                    [str(HC), "--json", "wait", "interactive", "--output", "wait-output-ok", "--timeout", "5"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                time.sleep(.3)
+                hc("send", "interactive", "echo wait-output-ok")
+                wait_out, wait_err = waiter.communicate(timeout=8)
+                self.assertEqual(waiter.returncode, 0, wait_err.decode())
+                wait_result = json.loads(wait_out)
+                self.assertEqual((wait_result["ended"], wait_result["reason"]), (True, "output"))
+
                 unnamed_a = hc_json("run", "--bg")
                 unnamed_b = hc_json("run", "--bg")
                 self.assertNotEqual(unnamed_a["address"], unnamed_b["address"])
@@ -194,6 +208,9 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("terminal.attach", framed.hello["methods"])
                 listed = framed.call("terminal.list")
                 self.assertTrue(any(t["name"] == "interactive" for t in listed["terminals"]))
+                subscribed = framed.call("events.subscribe", {"terminal": "interactive"})
+                self.assertEqual(len(subscribed["terminals"]), 1)
+                self.assertEqual(subscribed["terminals"][0]["name"], "interactive")
                 attached = framed.call("terminal.attach", {"terminal": "interactive", "cols": 80, "rows": 24})
                 self.assertEqual(attached["automatic_input"], True)
                 self.assertEqual(attached["resize_notifications"], False)
@@ -202,6 +219,16 @@ class SmokeTest(unittest.TestCase):
                 framed.send(channel, 0, b"echo framed-input-ok\n")
                 output = framed.until_text(channel, b"framed-input-ok")
                 self.assertNotIn(b"GHOSTSNP", output)
+
+                event_channel = subscribed["channel"]
+                framed.call("terminal.label", {"terminal": unnamed_a["address"], "labels": {"test.event": "other"}})
+                framed.call("terminal.label", {"terminal": "interactive", "labels": {"test.event": "mine"}})
+                payloads = [json.loads(f[2]) for f in framed.events if f[0] == event_channel]
+                self.assertFalse(any(p["params"].get("terminal") == unnamed_a["address"] for p in payloads), payloads)
+                mine = [p for p in payloads if p["params"].get("data", {}).get("labels", {}).get("test.event") == "mine"]
+                self.assertTrue(mine, payloads)
+                self.assertEqual(mine[-1]["params"]["type"], "labels")
+                self.assertNotIn("_record", mine[-1]["params"])
 
                 observed = framed.call("terminal.attach", {
                     "terminal": "interactive", "observe": True, "cols": 37, "rows": 11,

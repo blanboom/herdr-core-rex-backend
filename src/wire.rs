@@ -143,7 +143,7 @@ impl Connection {
                 hello["framed"] = (p["framed"] == true).into();
                 self.reply(id, Ok(hello))
             }
-            "events.subscribe" => match self.core.link.subscribe() {
+            "events.subscribe" => match self.core.link.subscribe(p) {
                 Ok((ch, rx, mut snapshot)) => {
                     let framed = self.framed;
                     if framed {

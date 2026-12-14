@@ -53,7 +53,7 @@ pub enum Kind {
 }
 pub trait Link: Send + Sync {
     fn call_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value>;
-    fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)>;
+    fn subscribe(&self, params: &Value) -> Result<(u32, async_channel::Receiver<Stream>, Value)>;
     fn attach(
         &self,
         terminal: &str,

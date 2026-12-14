@@ -181,6 +181,23 @@ fn output_tail(text: String, address: &str) -> String {
     )
 }
 
+/// The part of `current` printed after the earlier snapshot `before`, using
+/// their longest suffix/prefix overlap when scrollback has trimmed the front.
+fn appended_text<'a>(before: &str, current: &'a str) -> &'a str {
+    if let Some(stripped) = current.strip_prefix(before) {
+        return stripped;
+    }
+    let max = before.len().min(current.len()).min(4096);
+    for n in (1..=max).rev() {
+        if let Some(prefix) = current.get(..n)
+            && before.ends_with(prefix)
+        {
+            return &current[n..];
+        }
+    }
+    current
+}
+
 /// Stock hc's terminal-name rules, plus the decimal `rNN` ids this bridge hands out.
 fn check_terminal_name(name: &str) -> Result<()> {
     let allowed =
@@ -229,10 +246,86 @@ struct Saved {
     mod_panes: Decorations,
 }
 
+/// Terminal/document narrowing a subscriber asked for, as stock hc shapes it.
+#[derive(Clone, Default)]
+struct EventFilter {
+    terminal: Option<String>,
+    children_of: Option<String>,
+    labels: BTreeMap<String, String>,
+    docs: Vec<String>,
+}
+
+impl EventFilter {
+    fn all_terminals(&self) -> bool {
+        self.terminal.is_none() && self.children_of.is_none() && self.labels.is_empty()
+    }
+
+    fn wants_terminals(&self) -> bool {
+        self.docs.is_empty() || !self.all_terminals()
+    }
+
+    fn wants_doc(&self, name: &str) -> bool {
+        if self.docs.is_empty() {
+            return self.all_terminals();
+        }
+        self.docs
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix),
+                None => name == pattern,
+            })
+    }
+
+    fn matches_record(&self, record: &Value) -> bool {
+        self.terminal
+            .as_ref()
+            .is_none_or(|terminal| record["address"].as_str() == Some(terminal))
+            && self
+                .children_of
+                .as_ref()
+                .is_none_or(|parent| record["parent"].as_str() == Some(parent))
+            && self
+                .labels
+                .iter()
+                .all(|(key, value)| record["labels"][key].as_str() == Some(value))
+    }
+
+    fn matches_event(&self, params: &Value) -> bool {
+        if params["type"].as_str() == Some("doc") {
+            let name = params["data"]["name"]
+                .as_str()
+                .or_else(|| params["name"].as_str())
+                .unwrap_or_default();
+            return self.wants_doc(name);
+        }
+        if !self.wants_terminals() {
+            return false;
+        }
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| params["terminal"].as_str() != Some(terminal.as_str()))
+        {
+            return false;
+        }
+        if self.children_of.is_none() && self.labels.is_empty() {
+            return true;
+        }
+        params["_record"]
+            .as_object()
+            .is_some_and(|_| self.matches_record(&params["_record"]))
+    }
+}
+
+struct Subscriber {
+    tx: async_channel::Sender<Stream>,
+    filter: EventFilter,
+}
+
 /// One event stream for Herdr: every server's events, in one seq order.
 #[derive(Default)]
 struct Hub {
-    subscribers: Vec<async_channel::Sender<Stream>>,
+    subscribers: Vec<Subscriber>,
     seq: u64,
 }
 
@@ -643,10 +736,16 @@ impl Inner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         hub.seq += 1;
         line["params"]["seq"] = hub.seq.into();
-        let mut bytes = line.to_string().into_bytes();
+        let mut clean = line.clone();
+        if let Some(params) = clean["params"].as_object_mut() {
+            params.remove("_record");
+        }
+        let mut bytes = clean.to_string().into_bytes();
         bytes.push(b'\n');
-        hub.subscribers
-            .retain(|tx| tx.try_send(Stream::Data(bytes.clone())).is_ok());
+        hub.subscribers.retain(|sub| {
+            !sub.filter.matches_event(&line["params"])
+                || sub.tx.try_send(Stream::Data(bytes.clone())).is_ok()
+        });
     }
 
     fn emit_terminal(s: &mut State, kind: &str, address: &str, mut data: Value) {
@@ -656,11 +755,20 @@ impl Inner {
         if let Some(record) = data.get_mut("record") {
             *record = Self::shown(s, record.take());
         }
-        let address = Self::qualified(s, address);
-        Self::emit(
-            s,
-            json!({ "method": "event", "params": { "type": kind, "terminal": address, "data": data } }),
-        );
+        let key = Self::block_of(s, address).unwrap_or_else(|| address.to_owned());
+        let record = s.terminals.get(&key).cloned().map(|r| Self::shown(s, r));
+        let canonical = s
+            .terminals
+            .get(&key)
+            .and_then(|r| r["address"].as_str())
+            .unwrap_or(address)
+            .to_owned();
+        let address = Self::qualified(s, &canonical);
+        let mut params = json!({ "type": kind, "terminal": address, "data": data });
+        if let Some(record) = record {
+            params["_record"] = record;
+        }
+        Self::emit(s, json!({ "method": "event", "params": params }));
     }
 
     /// An address as Herdr sees it: `<host>/<address>` on a Rex host.
@@ -1580,6 +1688,12 @@ impl Inner {
     ) -> Result<Value> {
         let deadline = Instant::now() + timeout;
         let mut saw_working = false;
+        let mut seen = output.map(|_| {
+            self.read(&json!({ "terminal": address, "lines": 1000 }))
+                .ok()
+                .and_then(|r| r["text"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        });
         loop {
             let (status, turn, finished, exit_code, reported) = self.status_of(address);
             if finished {
@@ -1603,11 +1717,14 @@ impl Inner {
             }
             if let Some(want) = output {
                 let text = self
-                    .read(&json!({ "terminal": address }))
+                    .read(&json!({ "terminal": address, "lines": 1000 }))
                     .ok()
                     .and_then(|r| r["text"].as_str().map(str::to_owned))
                     .unwrap_or_default();
-                if text.contains(want) {
+                let new_text = seen
+                    .as_deref()
+                    .map_or(text.as_str(), |before| appended_text(before, &text));
+                if new_text.contains(want) {
                     let (_, turn, _, _, _) = self.status_of(address);
                     return Ok(json!({
                         "terminal": address, "ended": true, "reason": "output",
@@ -1615,6 +1732,7 @@ impl Inner {
                         "signal": null, "children": []
                     }));
                 }
+                seen = Some(text);
             }
             if Instant::now() >= deadline {
                 return Ok(json!({
@@ -2702,7 +2820,37 @@ impl Link for RexLink {
         }
     }
 
-    fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+    fn subscribe(&self, params: &Value) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+        let canonical = |address: &str| -> Result<String> {
+            let (server, local) = self.route(address)?;
+            let record = server.record(local)?;
+            Ok(record["address"].as_str().unwrap_or(address).to_owned())
+        };
+        let filter = EventFilter {
+            terminal: params["terminal"]
+                .as_str()
+                .filter(|terminal| !terminal.is_empty())
+                .map(canonical)
+                .transpose()?,
+            children_of: params["children_of"]
+                .as_str()
+                .filter(|terminal| !terminal.is_empty())
+                .map(canonical)
+                .transpose()?,
+            labels: params["labels"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                .collect(),
+            docs: params["docs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        };
         let (tx, rx) = async_channel::unbounded();
         // Subscribed first: whatever changes while the snapshot is read comes after its seq.
         let seq = {
@@ -2710,13 +2858,17 @@ impl Link for RexLink {
                 .hub
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            hub.subscribers.push(tx);
+            hub.subscribers.push(Subscriber {
+                tx,
+                filter: filter.clone(),
+            });
             hub.seq
         };
         let terminals: Vec<Value> = self
             .servers()
             .iter()
             .flat_map(|s| s.records(true))
+            .filter(|record| filter.wants_terminals() && filter.matches_record(record))
             .collect();
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         Ok((
