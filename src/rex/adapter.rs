@@ -953,17 +953,15 @@ impl Inner {
         s.aliases.herdr(block).to_owned()
     }
 
-    /// The block behind an address Herdr uses, once Rex has made it.
-    fn block_of(s: &State, address: &str) -> Option<String> {
-        if s.pending.contains_key(address) {
-            return None;
-        }
+    /// The registry key behind any terminal address Herdr uses. Unlike
+    /// `block_of`, a pending id already names a terminal for parent metadata.
+    fn terminal_key(s: &State, address: &str) -> Option<String> {
         let named = || {
             s.terminals.iter().find_map(|(key, record)| {
                 (record["name"].as_str() == Some(address)).then(|| key.clone())
             })
         };
-        let block = if s.terminals.contains_key(address) {
+        let key = if s.terminals.contains_key(address) {
             address.to_owned()
         } else if let Some(key) = named() {
             key
@@ -972,7 +970,15 @@ impl Inner {
         } else {
             s.aliases.rex(address).to_owned()
         };
-        s.terminals.contains_key(&block).then(|| block.to_owned())
+        s.terminals.contains_key(&key).then_some(key)
+    }
+
+    /// The block behind an address Herdr uses, once Rex has made it.
+    fn block_of(s: &State, address: &str) -> Option<String> {
+        if s.pending.contains_key(address) {
+            return None;
+        }
+        Self::terminal_key(s, address)
     }
 
     fn fresh_record(
@@ -1674,7 +1680,7 @@ impl Inner {
                     .split_once('/')
                     .and_then(|(machine, local)| (Some(machine) == own_prefix).then_some(local))
                     .unwrap_or(parent);
-                let found = Self::block_of(&s, local).and_then(|key| {
+                let found = Self::terminal_key(&s, local).and_then(|key| {
                     s.terminals
                         .get(&key)
                         .and_then(|record| record["address"].as_str().map(str::to_owned))
@@ -1687,7 +1693,7 @@ impl Inner {
                 if caller.contains('/') {
                     // A caller on another machine stays qualified, as stock hc keeps it.
                     record["parent"] = caller.into();
-                } else if let Some(key) = Self::block_of(&s, caller)
+                } else if let Some(key) = Self::terminal_key(&s, caller)
                     && let Some(parent_record) = s.terminals.get(&key)
                     && let Some(parent) = parent_record["address"].as_str()
                 {
