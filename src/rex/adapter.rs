@@ -1759,17 +1759,18 @@ impl Inner {
         Self::emit_terminal(&mut s, "created", &address, record.clone());
         let record = Self::shown(&s, record);
         drop(s);
-        // CLI callers may never open a viewer or write a layout. After the same
-        // placement grace as attach(), start their process detached in Rex.
-        let worker = self.clone();
-        let worker_address = address.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = worker.materialize(&worker_address) {
-                tracing::debug!("background terminal {worker_address}: {e:#}");
+        // Stock hc starts the program before terminal.run returns. A detached
+        // Rex block is invisible until a layout claims it, and project convergence
+        // can move it into place afterwards, so there is no reason to delay it.
+        if let Err(error) = self.materialize_after(&address, Duration::ZERO) {
+            let mut s = self.lock();
+            s.pending.remove(&address);
+            if s.terminals.remove(&address).is_some() {
+                Self::emit_terminal(&mut s, "removed", &address, json!({}));
             }
-        });
+            return Err(error);
+        }
         if p["wait"] == true {
-            self.materialize_after(&address, Duration::ZERO)?;
             let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
             let wait = self.wait_for(&address, None, None, timeout)?;
             let mut out = self.record(&address)?;
