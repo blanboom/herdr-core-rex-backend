@@ -26,7 +26,7 @@ pub enum Content {
         #[serde(alias = "context")]
         tab: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pane: Option<PaneFrame>,
+        pane: Option<Box<PaneFrame>>,
     },
     /// An agent's terminal, full size (`"focused"`: the selected agent).
     Agent {

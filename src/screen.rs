@@ -1,7 +1,7 @@
 //! Convert Rex snapshots to VT bytes accepted by unmodified Herdr.
 use anyhow::{Result, ensure};
 use ghostty_sys::*;
-use std::{ffi::c_void, mem::size_of, ptr};
+use std::{ffi::c_void, ptr};
 const SNAPSHOT_TAGS: std::ops::RangeInclusive<u16> = 1..=7;
 const SNAPSHOT_FINISH: u16 = 6;
 /// What a snapshot may take to import (Rex's own bound).
@@ -147,42 +147,42 @@ fn allocated(call: impl FnOnce(*mut *mut u8, *mut usize) -> GhosttyResult) -> Re
     Ok(bytes)
 }
 fn format(term: GhosttyTerminal, emit: GhosttyFormatterFormat, extras: bool) -> Result<Vec<u8>> {
-    let screen = GhosttyFormatterScreenExtra {
-        size: size_of::<GhosttyFormatterScreenExtra>(),
-        cursor: extras,
-        style: extras,
-        hyperlink: extras,
-        protection: extras,
-        kitty_keyboard: extras,
-        charsets: extras,
-    };
-    let extra = GhosttyFormatterTerminalExtra {
-        size: size_of::<GhosttyFormatterTerminalExtra>(),
-        palette: extras,
-        modes: extras,
-        scrolling_region: extras,
-        tabstops: extras,
-        pwd: extras,
-        keyboard: extras,
-        screen,
-    };
-    let opts = GhosttyFormatterTerminalOptions {
-        size: size_of::<GhosttyFormatterTerminalOptions>(),
-        emit,
-        unwrap: false,
-        trim: true,
-        extra,
-        selection: ptr::null(),
-    };
     let mut f = ptr::null_mut();
     check(
-        unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut f, term, opts) },
+        unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut f, term) },
         "create formatter",
+    )?;
+    let emit_value = emit;
+    check(
+        unsafe {
+            ghostty_formatter_set(
+                f,
+                GHOSTTY_FORMATTER_OPT_EMIT,
+                &emit_value as *const _ as *const c_void,
+            )
+        },
+        "set formatter output",
+    )?;
+    let extras_value = if extras {
+        GHOSTTY_FORMATTER_EXTRAS_ALL
+    } else {
+        GHOSTTY_FORMATTER_EXTRAS_NONE
+    };
+    check(
+        unsafe {
+            ghostty_formatter_set(
+                f,
+                GHOSTTY_FORMATTER_OPT_EXTRAS,
+                &extras_value as *const _ as *const c_void,
+            )
+        },
+        "set formatter extras",
     )?;
     let out = allocated(|p, n| unsafe { ghostty_formatter_format_alloc(f, ptr::null(), p, n) });
     unsafe { ghostty_formatter_free(f) };
     out
 }
+
 fn without_screen_switches(bytes: &[u8]) -> Vec<u8> {
     // The formatter's independent 47/1047/1049 bits can disagree with the
     // actual screen. Choose it explicitly above; synchronized output belongs

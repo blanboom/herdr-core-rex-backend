@@ -12,6 +12,7 @@ fn zig_target(target: &str) -> &'static str {
         "x86_64-apple-darwin" => "x86_64-macos",
         "aarch64-apple-darwin" => "aarch64-macos",
         "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+        "x86_64-pc-windows-gnu" => "x86_64-windows-gnu",
         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
         other => panic!("ghostty-sys: no Zig target for {other}"),
     }
@@ -44,7 +45,7 @@ fn main() {
         .arg("--cache-dir")
         .arg(out.join("zig-cache"))
         .status()
-        .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.16 required): {e}"));
+        .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.17 required): {e}"));
     assert!(
         status.success(),
         "zig build of libghostty-vt failed: {status}"
@@ -53,10 +54,17 @@ fn main() {
     // Only the static archive in the search path, so the linker can't pick the shared one.
     let lib = out.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Zig uses the Windows name even for the GNU Rust target; it is an ar
+        // archive either way, so only the linker-facing filename differs.
+        let name = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            "ghostty-vt.lib"
+        } else {
+            "libghostty-vt.a"
+        };
         std::fs::copy(
             out.join("zig-out/lib/ghostty-vt-static.lib"),
-            lib.join("ghostty-vt.lib"),
+            lib.join(name),
         )
         .unwrap();
     } else {
@@ -78,18 +86,27 @@ fn main() {
         .and_then(|l| l.strip_suffix("\","))
         .expect("zig env has no lib_dir");
 
+    let target = std::env::var("TARGET").unwrap();
     let include = src.join("include");
     let mut builder = bindgen::Builder::default()
         .header(include.join("ghostty/vt.h").to_string_lossy())
         .clang_arg(format!("-I{}", include.display()));
+    if std::env::var("HOST").ok().as_deref() != Some(target.as_str()) {
+        builder = builder.clang_arg(format!("--target={target}"));
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         // Apple's libclang has its builtin headers but needs the SDK for the C
-        // library (Zig's builtin headers clash with it there).
+        // library. When cross-checking away from macOS, use Zig's Darwin libc
+        // headers instead.
         if let Ok(sdk) = Command::new("xcrun").args(["--show-sdk-path"]).output() {
             builder = builder.clang_arg(format!(
                 "-isysroot{}",
                 String::from_utf8_lossy(&sdk.stdout).trim()
             ));
+        } else {
+            builder = builder
+                .clang_arg(format!("-isystem{zig_lib}/include"))
+                .clang_arg(format!("-isystem{zig_lib}/libc/include/any-darwin-any"));
         }
     } else if Command::new("clang").arg("--version").output().is_err() {
         // With a clang installed, bindgen asks it for its own builtin headers,

@@ -12,15 +12,32 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 pub const MAX_PAYLOAD: usize = 16 << 20;
+const MAX_GRID_CELLS: u32 = 65536;
+
+/// Rex's grid bound, reached without failing very large physical windows:
+/// keep the wrapping width exact and truncate height instead of cutting off
+/// the viewer.
+fn clamp_size(cols: u64, rows: u64) -> Option<(u16, u16)> {
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    // Width is the wrapping contract with the program. Keep it exact and spend
+    // the cell budget on as many rows as fit; a narrower grid would rewrap
+    // every line in the wider viewer.
+    let cols = cols.min(u64::from(u16::MAX)) as u16;
+    let row_budget = (MAX_GRID_CELLS / u32::from(cols)).max(1);
+    let rows = rows.min(u64::from(u16::MAX)).min(u64::from(row_budget)) as u16;
+    Some((cols, rows))
+}
 const DATA: u8 = 0;
 const CREDIT: u8 = 1;
 const CLOSE: u8 = 2;
 const RESIZE: u8 = 3;
 const FOCUS: u8 = 4;
 const FACTS: u8 = 5;
+const AUTOMATIC_INPUT: u8 = 6;
 struct Gate {
     credit: Mutex<usize>,
     changed: Condvar,
@@ -58,8 +75,8 @@ impl Gate {
 struct Connection {
     core: Arc<Core>,
     hello: Value,
-    framed: bool,
-    out: Mutex<io::Stdout>,
+    framed: AtomicBool,
+    out: Mutex<Box<dyn Write + Send>>,
     channels: Mutex<HashMap<u32, Arc<Gate>>>,
     closed: AtomicBool,
     calls: AtomicUsize,
@@ -68,13 +85,13 @@ impl Connection {
     fn frame(&self, ch: u32, kind: u8, p: &[u8]) -> Result<()> {
         ensure!(p.len() <= MAX_PAYLOAD, "frame too large");
         let mut out = self.out.lock().unwrap();
-        if self.framed {
+        if self.framed.load(Ordering::Relaxed) {
             out.write_all(&ch.to_le_bytes())?;
             out.write_all(&[kind])?;
             out.write_all(&(p.len() as u32).to_le_bytes())?;
         }
         out.write_all(p)?;
-        if !self.framed {
+        if !self.framed.load(Ordering::Relaxed) {
             out.write_all(b"\n")?;
         }
         out.flush()?;
@@ -105,50 +122,85 @@ impl Connection {
             return Ok(());
         }
         match method {
-            "hello" => self.reply(id, Ok(self.hello.clone())),
-            "events.subscribe" => {
-                if !self.framed {
+            "hello" => {
+                if p["generation"]
+                    .as_u64()
+                    .is_some_and(|generation| generation != crate::hc::GENERATION)
+                {
                     return self.reply(
                         id,
-                        Err(anyhow::anyhow!("events.subscribe requires framed mode")),
+                        Err(anyhow::Error::new(RpcError(json!({
+                            "message": format!("protocol generation {} not supported", p["generation"]),
+                            "data": {
+                                "kind": "unsupported_generation",
+                                "hint": format!("this core speaks generation {}", crate::hc::GENERATION),
+                            },
+                        })))),
                     );
                 }
-                match self.core.link.subscribe() {
-                    Ok((ch, rx, snapshot)) => {
+                let mut hello = self.hello.clone();
+                hello["framed"] = (p["framed"] == true).into();
+                self.reply(id, Ok(hello))
+            }
+            "events.subscribe" => match self.core.link.subscribe(p) {
+                Ok((ch, rx, mut snapshot)) => {
+                    let framed = self.framed.load(Ordering::Relaxed);
+                    if framed {
                         let gate = self.channel(ch);
                         self.reply(id, Ok(snapshot))?;
                         self.stream(ch, rx, gate, false);
-                        Ok(())
+                    } else {
+                        // Registering the channel lets connection shutdown drop this
+                        // subscription even while it has no output to wake its writer.
+                        self.channel(ch);
+                        if let Some(object) = snapshot.as_object_mut() {
+                            object.remove("channel");
+                        }
+                        self.reply(id, Ok(snapshot))?;
+                        self.plain_stream(rx, ch);
                     }
-                    Err(e) => self.reply(id, Err(e)),
+                    Ok(())
                 }
-            }
+                Err(e) => self.reply(id, Err(e)),
+            },
             "terminal.attach" => {
-                if !self.framed {
+                if !self.framed.load(Ordering::Relaxed) {
                     return self.reply(
                         id,
-                        Err(anyhow::anyhow!("terminal.attach requires framed mode")),
+                        Err(anyhow::Error::new(RpcError(json!({
+                            "message": "attach needs a framed connection",
+                            "data": {
+                                "kind": "needs_framed",
+                                "hint": "send hello with framed: true first, or use `hc attach`",
+                            },
+                        })))),
                     );
                 }
-                let cols = p["cols"].as_u64().unwrap_or(80);
-                let rows = p["rows"].as_u64().unwrap_or(24);
-                if cols == 0
-                    || rows == 0
-                    || cols > u16::MAX as u64
-                    || rows > u16::MAX as u64
-                    || cols * rows > 65536
-                {
+                let Some((cols, rows)) = clamp_size(
+                    p["cols"].as_u64().unwrap_or(80),
+                    p["rows"].as_u64().unwrap_or(24),
+                ) else {
                     return self.reply(id, Err(anyhow::anyhow!("invalid terminal size")));
-                }
+                };
                 match self.core.link.attach(
                     p["terminal"].as_str().unwrap_or_default(),
-                    cols as u16,
-                    rows as u16,
+                    cols,
+                    rows,
                     p["display"].clone(),
+                    p["observe"] == true,
                 ) {
                     Ok(a) => {
                         let gate = self.channel(a.channel);
-                        self.reply(id, Ok(json!({"channel":a.channel,"terminal":a.terminal})))?;
+                        self.reply(
+                            id,
+                            Ok(json!({
+                                "channel": a.channel,
+                                "terminal": a.terminal,
+                                "resize_notifications": false,
+                                "size_control": false,
+                                "automatic_input": true,
+                            })),
+                        )?;
                         self.stream(a.channel, a.stream, gate, true);
                         Ok(())
                     }
@@ -158,6 +210,24 @@ impl Connection {
             _ => self.reply(id, self.core.call(method, p.clone())),
         }
     }
+    /// Plain-mode events are ordinary JSON lines on the same connection,
+    /// exactly as stock hc's `events` command expects them.
+    fn plain_stream(self: &Arc<Self>, rx: async_channel::Receiver<Stream>, ch: u32) {
+        let this = self.clone();
+        std::thread::spawn(move || {
+            while let Ok(Stream::Data(bytes)) = rx.recv_blocking() {
+                let write = {
+                    let mut out = this.out.lock().unwrap();
+                    out.write_all(&bytes).and_then(|()| out.flush())
+                };
+                if write.is_err() {
+                    break;
+                }
+            }
+            this.core.link.detach(ch);
+        });
+    }
+
     fn channel(&self, ch: u32) -> Arc<Gate> {
         let g = Arc::new(Gate::new());
         self.channels.lock().unwrap().insert(ch, g.clone());
@@ -174,11 +244,7 @@ impl Connection {
         std::thread::spawn(move || {
             let mut filter = OutputFilter::default();
             let run = || -> Result<()> {
-                loop {
-                    let item = match rx.recv_blocking() {
-                        Ok(s) => s,
-                        Err(_) => break,
-                    };
+                while let Ok(item) = rx.recv_blocking() {
                     let bytes = match item {
                         Stream::Snapshot(b) => filter.feed(&snapshot_vt(&b)?),
                         Stream::Data(b) => {
@@ -213,9 +279,7 @@ impl Connection {
             }
             gate.close();
             this.channels.lock().unwrap().remove(&ch);
-            if terminal {
-                this.core.link.detach(ch);
-            }
+            this.core.link.detach(ch);
         });
     }
     fn control(&self, ch: u32, kind: u8, p: &[u8]) -> Result<()> {
@@ -224,7 +288,7 @@ impl Connection {
             return Ok(());
         };
         match kind {
-            DATA => self.core.link.input(ch, p),
+            DATA | AUTOMATIC_INPUT => self.core.link.input(ch, p),
             CREDIT => {
                 ensure!(p.len() == 4, "bad CREDIT");
                 g.add(u32::from_le_bytes(p.try_into().unwrap()) as usize);
@@ -238,10 +302,9 @@ impl Connection {
                 ensure!(p.len() == 4, "bad RESIZE");
                 let cols = u16::from_le_bytes(p[..2].try_into().unwrap());
                 let rows = u16::from_le_bytes(p[2..].try_into().unwrap());
-                ensure!(
-                    cols > 0 && rows > 0 && u32::from(cols) * u32::from(rows) <= 65536,
-                    "bad size"
-                );
+                let Some((cols, rows)) = clamp_size(u64::from(cols), u64::from(rows)) else {
+                    anyhow::bail!("bad size");
+                };
                 self.core.link.resize(ch, cols, rows);
             }
             FOCUS => {
@@ -253,12 +316,26 @@ impl Connection {
         }
         Ok(())
     }
-    fn shutdown(&self) {
+    fn shutdown(&self, close_link: bool) {
         self.closed.store(true, Ordering::Relaxed);
-        for g in self.channels.lock().unwrap().values() {
-            g.close();
+        let channels: Vec<(u32, Arc<Gate>)> = self
+            .channels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(channel, g)| (*channel, g.clone()))
+            .collect();
+        for (_, gate) in &channels {
+            gate.close();
         }
-        self.core.link.close();
+        // A stream with no output left to wake it must still stop its Rex data
+        // connection when the hc client disappears without CLOSE.
+        for (channel, _) in channels {
+            self.core.link.detach(channel);
+        }
+        if close_link {
+            self.core.link.close();
+        }
     }
 }
 pub fn read_frame(r: &mut impl Read) -> Result<Option<(u32, u8, Vec<u8>)>> {
@@ -278,7 +355,24 @@ pub fn read_frame(r: &mut impl Read) -> Result<Option<(u32, u8, Vec<u8>)>> {
     )))
 }
 pub fn serve(core: Arc<Core>, hello: Value) -> Result<()> {
-    let mut input = io::BufReader::new(io::stdin());
+    serve_io(core, hello, io::stdin(), io::stdout(), true)
+}
+
+/// Serves one hc protocol connection. `close_link` is for the one-shot
+/// stdin/stdout mode; socket servers pass false so one client cannot close
+/// the shared Rex backend for every other client.
+pub fn serve_io<R, W>(
+    core: Arc<Core>,
+    hello: Value,
+    input: R,
+    output: W,
+    close_link: bool,
+) -> Result<()>
+where
+    R: Read,
+    W: Write + Send + 'static,
+{
+    let mut input = io::BufReader::new(input);
     let mut line = String::new();
     input
         .by_ref()
@@ -286,42 +380,26 @@ pub fn serve(core: Arc<Core>, hello: Value) -> Result<()> {
         .read_line(&mut line)?;
     ensure!(line.len() <= MAX_PAYLOAD, "hello too large");
     let req: Value = serde_json::from_str(&line)?;
-    ensure!(req["method"] == "hello", "hello must be first");
-    let framed = req["params"]["framed"] == true;
+    // `hc connect`/apps negotiate with hello; short-lived `hc` commands send
+    // their one plain JSON-RPC call immediately without one.
+    let first_is_hello = req["method"] == "hello";
+    let generation_ok = req["params"]["generation"]
+        .as_u64()
+        .is_none_or(|generation| generation == crate::hc::GENERATION);
+    let framed = first_is_hello && req["params"]["framed"] == true && generation_ok;
     let this = Arc::new(Connection {
         core,
         hello,
-        framed: false,
-        out: Mutex::new(io::stdout()),
+        framed: AtomicBool::new(false),
+        out: Mutex::new(Box::new(output)),
         channels: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
     });
     this.call(req)?;
-    // Handshake has been sent as one JSON line. All later bytes use the negotiated mode.
-    let mut this = Arc::try_unwrap(this).ok().unwrap();
-    this.framed = framed;
-    let this = Arc::new(this);
-    let tick = Arc::downgrade(&this);
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let Some(c) = tick.upgrade() else { break };
-            if c.closed.load(Ordering::Relaxed) {
-                break;
-            }
-            if c.framed
-                && c.frame(
-                    0,
-                    DATA,
-                    br#"{"jsonrpc":"2.0","method":"heartbeat","params":{}}"#,
-                )
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    // The first reply is always one JSON line. Only a framed hello changes
+    // what later bytes mean.
+    this.framed.store(framed, Ordering::Relaxed);
     let run = || -> Result<()> {
         loop {
             let req: Value = if framed {
@@ -367,13 +445,22 @@ pub fn serve(core: Arc<Core>, hello: Value) -> Result<()> {
     };
     let mut run = run;
     let result = run();
-    this.shutdown();
+    this.shutdown(close_link);
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    #[test]
+    fn oversized_windows_keep_their_wrapping_width() {
+        let (cols, rows) = clamp_size(512, 256).unwrap();
+        assert_eq!((cols, rows), (512, 128), "width stays exact");
+        assert_eq!(clamp_size(0, 24), None);
+        let (cols, rows) = clamp_size(u64::from(u16::MAX) * 2, u64::from(u16::MAX) * 2).unwrap();
+        assert!(u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS);
+    }
     #[test]
     fn rejects_oversize_and_truncated_frames_before_allocating() {
         let mut h = vec![0; 5];

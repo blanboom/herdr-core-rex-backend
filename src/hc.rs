@@ -8,13 +8,25 @@ pub const USES: &[&str] = &[
     "terminal.list",
     "terminal.get",
     "terminal.kill",
+    "terminal.rm",
     "terminal.label",
     "terminal.attach",
     "terminal.read",
     "terminal.keep",
+    "terminal.send",
+    "terminal.wait",
+    "terminal.keys",
+    "terminal.interrupt",
     "doc.get",
     "doc.set",
     "events.subscribe",
+    "machine.list",
+    "machine.add",
+    "machine.rm",
+    "machine.rename",
+    "server.status",
+    "templates.list",
+    "rpc.discover",
 ];
 pub enum Stream {
     Data(Vec<u8>),
@@ -41,8 +53,15 @@ pub enum Kind {
 }
 pub trait Link: Send + Sync {
     fn call_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value>;
-    fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)>;
-    fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value) -> Result<Attached>;
+    fn subscribe(&self, params: &Value) -> Result<(u32, async_channel::Receiver<Stream>, Value)>;
+    fn attach(
+        &self,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        display: Value,
+        observe: bool,
+    ) -> Result<Attached>;
     fn input(&self, channel: u32, bytes: &[u8]);
     fn reply(&self, channel: u32, bytes: &[u8]);
     fn credit(&self, channel: u32, n: usize);

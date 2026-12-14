@@ -29,20 +29,111 @@ const PLACE_WAIT: Duration = Duration::from_secs(2);
 /// Steps one document write may take before it gives up.
 const MAX_STEPS: usize = 64;
 
+fn random_hex() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        return format!("{:x}", now_ms());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Replaces a small state file atomically on the filesystems this bridge supports.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let tmp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        random_hex()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn host_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .unwrap_or_else(|| "rex".into());
+    let clean: String = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        "rex".into()
+    } else {
+        clean
+    }
+}
+
+/// The endpoint's permanent herdr-core identity, kept until its bridge state is wiped.
+fn core_identity(saved_at: &std::path::Path) -> Result<CoreIdentity> {
+    let mut saved: Saved = std::fs::read(saved_at)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if let Some(core) = &saved.core {
+        return Ok(core.clone());
+    }
+    let core = CoreIdentity {
+        id: random_hex(),
+        name: host_name(),
+    };
+    saved.core = Some(core.clone());
+    if let Some(parent) = saved_at.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_atomic(saved_at, &serde_json::to_vec_pretty(&saved)?)?;
+    Ok(core)
+}
+
 /// Connects to `endpoint`, keeping Herdr's own ids for Rex's in `saved`.
 pub fn connect_to(endpoint: Endpoint, saved: std::path::PathBuf) -> Result<Arc<Core>> {
+    let identity = core_identity(&saved)?;
     let control = Control::connect(&endpoint, "Herdr")
         .with_context(|| format!("cannot reach the Rex server at {}", endpoint.origin))?;
     let version = control
         .call("server.version", json!({}), CALL)
         .unwrap_or(Value::Null);
-    let link = RexLink::start(control, endpoint, saved)?;
+    let link = RexLink::start(control, endpoint, saved, identity.clone())?;
     // Herdr checks a core's generation, version and methods: Rex serves all of them.
+    let mut methods = vec!["hello"];
+    methods.extend_from_slice(hc::USES);
     let hello = json!({
         "generation": hc::GENERATION,
         "version": hc::VERSION,
-        "methods": hc::USES,
-        "features": ["shell"],
+        "core": identity,
+        "framed": false,
+        "methods": methods,
+        "features": ["framed", "attach", "events", "status", "shell", "automatic_input"],
+        "keeps_running_after_logout": null,
+        "logout_linger_user": null,
         "backend": "rex",
         "rex": version,
     });
@@ -73,10 +164,139 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The bounded tail a foreground run returns, in stock hc's shape.
+fn output_tail(text: String, address: &str) -> String {
+    const RUN_OUTPUT: usize = 50_000;
+    if text.len() <= RUN_OUTPUT {
+        return text;
+    }
+    let mut from = text.len() - RUN_OUTPUT;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let from = text[from..].find('\n').map_or(from, |at| from + at + 1);
+    format!(
+        "[hc] earlier output cut: hc read {address} --lines 1000\n{}",
+        &text[from..]
+    )
+}
+
+/// The part of `current` printed after the earlier snapshot `before`, using
+/// their longest suffix/prefix overlap when scrollback has trimmed the front.
+fn utf8_tail(s: &str, bytes: usize) -> &str {
+    if s.len() <= bytes {
+        return s;
+    }
+    let mut start = s.len() - bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Whether newly appended output completes `want`, remembering enough of the
+/// previous fragment to catch a marker split across two reads.
+fn output_match(tail: &str, fragment: &str, want: &str) -> (bool, String) {
+    let mut haystack = String::with_capacity(tail.len() + fragment.len());
+    haystack.push_str(tail);
+    haystack.push_str(fragment);
+    let found = haystack.contains(want);
+    let keep = want.len().saturating_sub(1).min(4096);
+    let next = utf8_tail(&haystack, keep).to_owned();
+    (found, next)
+}
+
+/// After `t` and a first digit 1-9, ids count in these 30: no vowels and no l.
+/// This is herdr-core's public terminal id encoding; remote cores parse it.
+const ID_SYMBOLS: &[u8; 30] = b"0123456789bcdfghjkmnpqrstvwxyz";
+
+fn terminal_address(n: u32) -> String {
+    let (mut rest, mut size, mut len) = (u64::from(n) - 1, 9u64, 0);
+    while rest >= size {
+        rest -= size;
+        size *= 30;
+        len += 1;
+    }
+    let mut tail = vec![0u8; len];
+    for b in tail.iter_mut().rev() {
+        *b = ID_SYMBOLS[(rest % 30) as usize];
+        rest /= 30;
+    }
+    format!("t{}{}", rest + 1, String::from_utf8(tail).expect("ascii"))
+}
+
+fn terminal_id_shaped(local: &str) -> bool {
+    let Some(rest) = local.strip_prefix('t') else {
+        return false;
+    };
+    rest.starts_with(|c: char| matches!(c, '1'..='9'))
+        && rest.bytes().all(|b| ID_SYMBOLS.contains(&b))
+}
+
+fn parse_terminal_id(local: &str) -> Option<u32> {
+    if !terminal_id_shaped(local) {
+        return None;
+    }
+    let mut symbols = local[1..]
+        .bytes()
+        .map(|b| ID_SYMBOLS.iter().position(|&s| s == b).unwrap() as u64);
+    let mut rest = symbols.next()? - 1;
+    let (mut before, mut size) = (0u64, 9u64);
+    for v in symbols {
+        rest = rest.checked_mul(30)?.checked_add(v)?;
+        before = before.checked_add(size)?;
+        size = size.checked_mul(30)?;
+    }
+    u32::try_from(before.checked_add(rest)? + 1).ok()
+}
+
+fn local_terminal(address: &str) -> &str {
+    address.rsplit('/').next().unwrap_or(address)
+}
+
+fn appended_text<'a>(before: &str, current: &'a str) -> &'a str {
+    if let Some(stripped) = current.strip_prefix(before) {
+        return stripped;
+    }
+    let max = before.len().min(current.len()).min(4096);
+    for n in (1..=max).rev() {
+        if let Some(prefix) = current.get(..n)
+            && before.ends_with(prefix)
+        {
+            return &current[n..];
+        }
+    }
+    // A rewritten screen is not output. Treating the replacement as appended
+    // text can invent a marker across the join that the program never printed.
+    ""
+}
+
+/// Stock hc's terminal-name rules, plus the decimal `rNN` ids this bridge hands out.
+fn check_terminal_name(name: &str) -> Result<()> {
+    let allowed =
+        |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.');
+    let starts = name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !starts || name.len() > 32 || !name.chars().all(allowed) || terminal_id_shaped(name) {
+        return Err(rpc(
+            "invalid_params",
+            format!(
+                "bad name {name:?}: use 1-32 of a-z 0-9 - _ . starting with a letter or digit, not shaped like an id (t7)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A terminal `terminal.run` asked for, before Rex has a block for it.
 struct PendingRun {
     spec: Pending,
     labels: Map<String, Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CoreIdentity {
+    id: String,
+    name: String,
 }
 
 /// What Herdr remembers about Rex between runs: its own ids for Rex's, and
@@ -84,17 +304,101 @@ struct PendingRun {
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     #[serde(default)]
+    core: Option<CoreIdentity>,
+    #[serde(default)]
     aliases: BTreeMap<String, String>,
+    /// Stable terminal.run metadata Rex does not own: name, argv, cwd and user labels.
+    #[serde(default)]
+    terminal_meta: BTreeMap<String, Value>,
+    /// Next herdr-core terminal id; persisted so restart never reuses one.
+    #[serde(default)]
+    next_terminal: u32,
+    /// Pre-t<number> development addresses kept only so programs started with
+    /// them in HC_TERMINAL_ID can still name themselves.
+    #[serde(default)]
+    legacy_aliases: BTreeMap<String, String>,
     #[serde(default)]
     extras: BTreeMap<String, SpaceExtra>,
     #[serde(default)]
     mod_panes: Decorations,
 }
 
+/// Terminal/document narrowing a subscriber asked for, as stock hc shapes it.
+#[derive(Clone, Default)]
+struct EventFilter {
+    terminal: Option<String>,
+    children_of: Option<String>,
+    labels: BTreeMap<String, String>,
+    docs: Vec<String>,
+}
+
+impl EventFilter {
+    fn all_terminals(&self) -> bool {
+        self.terminal.is_none() && self.children_of.is_none() && self.labels.is_empty()
+    }
+
+    fn wants_terminals(&self) -> bool {
+        self.docs.is_empty() || !self.all_terminals()
+    }
+
+    fn wants_doc(&self, name: &str) -> bool {
+        if self.docs.is_empty() {
+            return self.all_terminals();
+        }
+        self.docs
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix),
+                None => name == pattern,
+            })
+    }
+
+    fn matches_record(&self, record: &Value) -> bool {
+        self.terminal
+            .as_ref()
+            .is_none_or(|terminal| record["address"].as_str() == Some(terminal))
+            && self
+                .children_of
+                .as_ref()
+                .is_none_or(|parent| record["parent"].as_str() == Some(parent))
+            && self
+                .labels
+                .iter()
+                .all(|(key, value)| record["labels"][key].as_str() == Some(value))
+    }
+
+    fn matches_now(&self, params: &Value) -> bool {
+        self.wants_terminals()
+            && params["_record"].is_object()
+            && self.matches_record(&params["_record"])
+    }
+
+    fn matches_before(&self, params: &Value) -> bool {
+        self.wants_terminals() && params["_was"].is_object() && self.matches_record(&params["_was"])
+    }
+
+    fn matches_event(&self, params: &Value) -> bool {
+        if params["type"].as_str() == Some("doc") {
+            let name = params["data"]["name"]
+                .as_str()
+                .or_else(|| params["name"].as_str())
+                .unwrap_or_default();
+            return self.wants_doc(name);
+        }
+        self.matches_now(params) || self.matches_before(params)
+    }
+}
+
+struct Subscriber {
+    channel: u32,
+    tx: async_channel::Sender<Stream>,
+    filter: EventFilter,
+}
+
 /// One event stream for Herdr: every server's events, in one seq order.
 #[derive(Default)]
 struct Hub {
-    subscribers: Vec<async_channel::Sender<Stream>>,
+    subscribers: Vec<Subscriber>,
     seq: u64,
 }
 
@@ -108,6 +412,9 @@ struct State {
     doc: Value,
     version: u64,
     aliases: Aliases,
+    legacy_aliases: HashMap<String, String>,
+    terminal_meta: BTreeMap<String, Value>,
+    core: Option<CoreIdentity>,
     extras: BTreeMap<String, SpaceExtra>,
     mod_panes: Decorations,
     /// Terminal records as herdr-core shapes them: by block id, or by
@@ -116,19 +423,26 @@ struct State {
     /// The session each block is in.
     sessions: HashMap<String, String>,
     pending: BTreeMap<String, PendingRun>,
+    /// Pending terminals killed while Rex may already be creating their block.
+    /// Kept for longer than Rex's bounded creation call: another waiting caller
+    /// cannot know whether the create is still in flight and must not clear one.
+    cancelling: BTreeMap<String, Instant>,
     placeholders: Vec<String>,
     /// The event stream to Herdr, shared by every server.
     hub: Arc<Mutex<Hub>>,
     /// The machine name Herdr knows this server by (a Rex host's label);
     /// empty for the home server. Addresses Herdr sees are `<prefix>/<address>`.
     prefix: String,
-    next_pending: u64,
+    /// On a host, the home core whose ids are stripped back to bare local addresses.
+    home_core: Option<CoreIdentity>,
+    next_pending: u32,
     channels: HashMap<u32, Channel>,
 }
 
 struct Channel {
     session: String,
     block: String,
+    observe: bool,
     stop: Arc<AtomicBool>,
     /// Ends a read blocked in the stream's thread, once it has a connection.
     stopper: Arc<Mutex<Option<DataStop>>>,
@@ -166,10 +480,29 @@ struct Inner {
     inputs: Mutex<mpsc::Sender<Input>>,
 }
 
+fn openrpc() -> Value {
+    let mut schema: Value = serde_json::from_str(include_str!("../../schema/hc.openrpc.json"))
+        .expect("bundled OpenRPC schema is valid JSON");
+    let mut supported: Vec<&str> = hc::USES.to_vec();
+    supported.push("hello");
+    if let Some(methods) = schema["methods"].as_array_mut() {
+        methods.retain(|method| {
+            method["name"]
+                .as_str()
+                .is_some_and(|name| supported.contains(&name))
+        });
+    }
+    schema["info"]["version"] = hc::VERSION.into();
+    schema["info"]["description"] = "Terminal runtime API backed by Rex. JSON-RPC 2.0, one message per line on the hc socket (or framed after `hello`). Protocol generation 1. Errors carry a stable `data.kind`.".into();
+    schema
+}
+
 pub struct RexLink {
     home: Arc<Inner>,
     hosts: Arc<Hosts>,
     hub: Arc<Mutex<Hub>>,
+    core: CoreIdentity,
+    started: Instant,
     next_channel: AtomicU32,
     /// The server behind each attached channel.
     routes: Mutex<HashMap<u32, Arc<Inner>>>,
@@ -180,9 +513,17 @@ impl RexLink {
         control: Arc<Control>,
         endpoint: Endpoint,
         saved: std::path::PathBuf,
+        core: CoreIdentity,
     ) -> Result<RexLink> {
         let hub = Arc::new(Mutex::new(Hub::default()));
-        let home = Inner::open(control, endpoint, saved.clone(), hub.clone(), String::new())?;
+        let home = Inner::open(
+            control,
+            endpoint,
+            saved.clone(),
+            hub.clone(),
+            String::new(),
+            None,
+        )?;
         let home_host = home
             .call("server.status", json!({}))
             .ok()
@@ -198,10 +539,33 @@ impl RexLink {
             hub: hub.clone(),
             stop: AtomicBool::new(false),
         });
+        let heartbeat_hub = Arc::downgrade(&hub);
+        let _ = std::thread::Builder::new()
+            .name("hc-event-heartbeats".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(15));
+                    let Some(hub) = heartbeat_hub.upgrade() else {
+                        break;
+                    };
+                    let mut hub = hub
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let line = format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","method":"heartbeat","params":{"seq":hub.seq}})
+                    )
+                    .into_bytes();
+                    hub.subscribers
+                        .retain(|sub| sub.tx.try_send(Stream::Data(line.clone())).is_ok());
+                }
+            });
         Ok(RexLink {
             home,
             hosts,
             hub,
+            core,
+            started: Instant::now(),
             next_channel: AtomicU32::new(1),
             routes: Mutex::new(HashMap::new()),
         })
@@ -255,23 +619,91 @@ impl Inner {
         saved_at: std::path::PathBuf,
         hub: Arc<Mutex<Hub>>,
         prefix: String,
+        home_core: Option<CoreIdentity>,
     ) -> Result<Arc<Inner>> {
         let (inputs, queue) = mpsc::channel();
         let saved: Saved = std::fs::read(&saved_at)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let next_pending = saved
+        let mut saved = saved;
+        let mut next_pending = saved.next_terminal.max(
+            saved
+                .aliases
+                .keys()
+                .filter_map(|id| parse_terminal_id(id))
+                .max()
+                .unwrap_or(0),
+        );
+        // Development builds briefly used r<number>. Migrate those block aliases:
+        // remote stock cores only recognize herdr-core's t<number> encoding.
+        let legacy: Vec<(String, String)> = saved
             .aliases
-            .keys()
-            .filter_map(|id| id.strip_prefix('r')?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
+            .iter()
+            .filter(|(herdr, rex)| rex.starts_with("block:") && parse_terminal_id(herdr).is_none())
+            .map(|(herdr, rex)| (herdr.clone(), rex.clone()))
+            .collect();
+        for (old, rex) in legacy {
+            let existing = saved
+                .aliases
+                .iter()
+                .find(|(herdr, other)| *other == &rex && parse_terminal_id(herdr).is_some())
+                .map(|(herdr, _)| herdr.clone());
+            let new = existing.unwrap_or_else(|| {
+                next_pending += 1;
+                terminal_address(next_pending)
+            });
+            saved.aliases.remove(&old);
+            saved.aliases.insert(new.clone(), rex.clone());
+            saved.legacy_aliases.insert(old.clone(), rex);
+            if let Some(meta) = saved.terminal_meta.remove(&old) {
+                saved.terminal_meta.entry(new).or_insert(meta);
+            }
+        }
+        // A creation event can beat a create reply in older saved state and
+        // leave two forward aliases for one block. Keep the metadata-bearing
+        // (or lowest) id as canonical; the loser still resolves for programs
+        // that inherited it in HC_TERMINAL_ID, but no longer owns the block.
+        let mut by_rex: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (herdr, rex) in &saved.aliases {
+            if rex.starts_with("block:") && parse_terminal_id(herdr).is_some() {
+                by_rex.entry(rex.clone()).or_default().push(herdr.clone());
+            }
+        }
+        for (rex, ids) in by_rex {
+            if ids.len() < 2 {
+                continue;
+            }
+            let canonical = ids
+                .iter()
+                .find(|id| saved.terminal_meta.contains_key(*id))
+                .or_else(|| {
+                    ids.iter()
+                        .min_by_key(|id| parse_terminal_id(id).unwrap_or(u32::MAX))
+                })
+                .expect("duplicate aliases")
+                .clone();
+            for id in ids {
+                if id == canonical {
+                    continue;
+                }
+                saved.aliases.remove(&id);
+                saved.legacy_aliases.insert(id.clone(), rex.clone());
+                if let Some(meta) = saved.terminal_meta.remove(&id) {
+                    saved.terminal_meta.entry(canonical.clone()).or_insert(meta);
+                }
+            }
+        }
+        saved.next_terminal = next_pending;
         let mut state = State {
+            core: saved.core,
+            terminal_meta: saved.terminal_meta,
+            legacy_aliases: saved.legacy_aliases.into_iter().collect(),
             extras: saved.extras,
             mod_panes: saved.mod_panes,
             hub,
             prefix,
+            home_core,
             next_pending,
             ..State::default()
         };
@@ -423,6 +855,7 @@ impl Inner {
             Self::sync_blocks(&mut s, &session, &listed);
         }
         Self::retab(&mut s);
+        self.save(&s);
         Self::changed(&mut s);
         drop(s);
         self.placed.notify_all();
@@ -468,34 +901,79 @@ impl Inner {
         }
         s.doc = doc;
         s.version += 1;
-        Self::emit(s, json!({ "method": "event", "params": { "type": "doc" } }));
+        Self::emit(
+            s,
+            json!({ "method": "event", "params": {
+                "type": "doc",
+                "data": { "name": "herdr-app", "version": s.version },
+            } }),
+        );
     }
 
     fn emit(s: &State, mut line: Value) {
+        line["jsonrpc"] = "2.0".into();
         let mut hub = s
             .hub
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         hub.seq += 1;
         line["params"]["seq"] = hub.seq.into();
-        let mut bytes = line.to_string().into_bytes();
-        bytes.push(b'\n');
-        hub.subscribers
-            .retain(|tx| tx.try_send(Stream::Data(bytes.clone())).is_ok());
+        let mut clean = line.clone();
+        if let Some(params) = clean["params"].as_object_mut() {
+            params.remove("_record");
+            params.remove("_was");
+        }
+        hub.subscribers.retain(|sub| {
+            let params = &line["params"];
+            let mut event = clean.clone();
+            if params["type"].as_str() == Some("doc") {
+                if !sub.filter.matches_event(params) {
+                    return true;
+                }
+            } else {
+                let now = sub.filter.matches_now(params);
+                let before = sub.filter.matches_before(params);
+                if !now && !before {
+                    return true;
+                }
+                if now && !before && params["_was"].is_object() {
+                    event["params"]["data"]["record"] = params["_record"].clone();
+                }
+            }
+            let mut bytes = event.to_string().into_bytes();
+            bytes.push(b'\n');
+            sub.tx.try_send(Stream::Data(bytes)).is_ok()
+        });
     }
 
     fn emit_terminal(s: &mut State, kind: &str, address: &str, mut data: Value) {
+        let was = data
+            .as_object_mut()
+            .and_then(|data| data.remove("_was"))
+            .map(|record| Self::shown(s, record));
         if data.get("address").is_some() {
             data = Self::shown(s, data);
         }
         if let Some(record) = data.get_mut("record") {
             *record = Self::shown(s, record.take());
         }
-        let address = Self::qualified(s, address);
-        Self::emit(
-            s,
-            json!({ "method": "event", "params": { "type": kind, "terminal": address, "data": data } }),
-        );
+        let key = Self::terminal_key(s, address).unwrap_or_else(|| address.to_owned());
+        let record = s.terminals.get(&key).cloned().map(|r| Self::shown(s, r));
+        let canonical = s
+            .terminals
+            .get(&key)
+            .and_then(|r| r["address"].as_str())
+            .unwrap_or(address)
+            .to_owned();
+        let address = Self::qualified(s, &canonical);
+        let mut params = json!({ "type": kind, "terminal": address, "data": data });
+        if let Some(record) = record {
+            params["_record"] = record;
+        }
+        if let Some(was) = was {
+            params["_was"] = was;
+        }
+        Self::emit(s, json!({ "method": "event", "params": params }));
     }
 
     /// An address as Herdr sees it: `<host>/<address>` on a Rex host.
@@ -512,6 +990,19 @@ impl Inner {
         if let Some(address) = record["address"].as_str() {
             record["address"] = Self::qualified(s, address).into();
         }
+        if let Some(parent) = record["parent"].as_str() {
+            if parent.contains('/') {
+                if let Some((machine, local)) = parent.split_once('/')
+                    && s.home_core
+                        .as_ref()
+                        .is_some_and(|home| machine == home.id || machine == home.name)
+                {
+                    record["parent"] = local.into();
+                }
+            } else {
+                record["parent"] = Self::qualified(s, parent).into();
+            }
+        }
         record
     }
 
@@ -519,14 +1010,52 @@ impl Inner {
         s.aliases.herdr(block).to_owned()
     }
 
+    /// The registry key behind any terminal address Herdr uses. Unlike
+    /// `block_of`, a pending id already names a terminal for parent metadata.
+    fn terminal_key(s: &State, address: &str) -> Option<String> {
+        let named = || {
+            s.terminals
+                .iter()
+                .filter(|(_, record)| record["name"].as_str() == Some(address))
+                .max_by_key(|(_, record)| {
+                    (
+                        record["state"] == "live",
+                        record["created_ms"].as_u64().unwrap_or(0),
+                    )
+                })
+                .map(|(key, _)| key.clone())
+        };
+        let key = if s.terminals.contains_key(address) {
+            address.to_owned()
+        } else if let Some(key) = named() {
+            key
+        } else if let Some(block) = s.legacy_aliases.get(address) {
+            block.clone()
+        } else {
+            s.aliases.rex(address).to_owned()
+        };
+        s.terminals.contains_key(&key).then_some(key)
+    }
+
     /// The block behind an address Herdr uses, once Rex has made it.
     fn block_of(s: &State, address: &str) -> Option<String> {
-        if s.pending.contains_key(address) {
-            return None;
-        }
-        let block = s.aliases.rex(address);
-        s.terminals.contains_key(block).then(|| block.to_owned())
+        let key = Self::terminal_key(s, address)?;
+        (!s.pending.contains_key(&key)).then_some(key)
     }
+
+    const RECORD_META_KEYS: &[&str] = &[
+        "name",
+        "labels",
+        "argv",
+        "cwd",
+        "created_ms",
+        "parent",
+        "keep",
+        "notify",
+        "die_with_parent",
+        "rm",
+        "template",
+    ];
 
     fn fresh_record(
         address: &str,
@@ -548,10 +1077,27 @@ impl Inner {
             "rows": 0,
             "title": "",
             "status": null,
+            "status_ms": null,
             "records": {},
             "reported": false,
             "turn": 0,
-            "keep": true,
+            "template": null,
+            "parent": null,
+            "notify": true,
+            "die_with_parent": false,
+            "rm": false,
+            "keep": false,
+            "pid": null,
+            "exit_code": null,
+            "signal": null,
+            "reason": null,
+            "finished_ms": null,
+            "foreground": null,
+            "identity": "ghostty",
+            "first_message": null,
+            "paste_gap_ms": null,
+            "stop": null,
+            "submit": null,
         })
     }
 
@@ -568,8 +1114,22 @@ impl Inner {
             if s.terminals.contains_key(block) {
                 continue;
             }
-            let address = Self::address(s, block);
-            let record = Self::fresh_record(&address, &b["label"], Map::new(), &[], "");
+            let address = s.aliases.to_herdr.get(block).cloned().unwrap_or_else(|| {
+                s.next_pending += 1;
+                let address = terminal_address(s.next_pending);
+                s.aliases.bind(&address, block);
+                address
+            });
+            // Rex's display label is not herdr-core's unique optional `name`;
+            // the bridge's saved metadata is.
+            let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
+            if let Some(meta) = s.terminal_meta.get(&address).cloned() {
+                for key in Self::RECORD_META_KEYS {
+                    if let Some(value) = meta.get(key) {
+                        record[key] = value.clone();
+                    }
+                }
+            }
             s.terminals.insert(block.to_owned(), record.clone());
             Self::emit_terminal(s, "created", &address, record);
         }
@@ -618,6 +1178,7 @@ impl Inner {
             next.insert("herdr.space".into(), space.into());
             next.insert("herdr.tab".into(), tab.into());
             if next != labels {
+                let was = t.clone();
                 t["labels"] = Value::Object(next);
                 let record = t.clone();
                 let labels = record["labels"].clone();
@@ -625,7 +1186,7 @@ impl Inner {
                     s,
                     "labels",
                     &address,
-                    json!({ "labels": labels, "record": record }),
+                    json!({ "labels": labels, "_was": was }),
                 );
             }
         }
@@ -656,17 +1217,35 @@ impl Inner {
             Self::emit_status(&mut s, block);
         }
         if let Some(p) = &process {
-            let t = s.terminals.get_mut(block).unwrap();
-            if let Some(pid) = p.pointer("/child/pid") {
-                t["pid"] = pid.clone();
+            {
+                let t = s.terminals.get_mut(block).unwrap();
+                if let Some(pid) = p.pointer("/child/pid") {
+                    t["pid"] = pid.clone();
+                }
+                if let Some(cwd) = p.pointer("/child/cwd").and_then(Value::as_str) {
+                    t["cwd"] = cwd.into();
+                }
+                if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
+                    let fg = foreground(f);
+                    t["foreground"] = fg.clone();
+                    Self::emit_terminal(&mut s, "foreground", &address, fg);
+                }
             }
-            if let Some(cwd) = p.pointer("/child/cwd").and_then(Value::as_str) {
-                t["cwd"] = cwd.into();
-            }
-            if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
-                let fg = foreground(f);
-                t["foreground"] = fg.clone();
-                Self::emit_terminal(&mut s, "foreground", &address, fg);
+            if p.get("child").is_none_or(|child| child.is_null())
+                && let Some(exit) = p.get("last_exit").filter(|exit| exit.is_object())
+            {
+                let data = json!({
+                    "reason": "exited",
+                    "exit_code": exit["exit_code"],
+                    "signal": null,
+                    "finished_ms": now_ms(),
+                });
+                let t = s.terminals.get_mut(block).unwrap();
+                for k in ["reason", "exit_code", "signal", "finished_ms"] {
+                    t[k] = data[k].clone();
+                }
+                t["state"] = "finished".into();
+                Self::emit_terminal(&mut s, "finished", &address, data);
             }
         }
         if let Some(size) = &size {
@@ -736,19 +1315,21 @@ impl Inner {
         let Some(t) = s.terminals.get(block) else {
             return;
         };
-        let (status, records, reported, turn) = (
+        let (status, records, reported, turn, status_ms, state) = (
             t["status"].clone(),
             t["records"].clone(),
             t["reported"].clone(),
             t["turn"].clone(),
+            t["status_ms"].clone(),
+            t["status"]["state"].clone(),
         );
         Self::emit_terminal(
             s,
             "status",
             &address,
-            json!({ "status": status, "records": records, "reported": reported }),
+            json!({ "status": status, "records": records, "reported": reported, "status_ms": status_ms }),
         );
-        Self::emit_terminal(s, "turn", &address, json!({ "turn": turn }));
+        Self::emit_terminal(s, "turn", &address, json!({ "turn": turn, "state": state }));
     }
 
     // ---- events ------------------------------------------------------------
@@ -808,6 +1389,7 @@ impl Inner {
                         let mut s = self.lock();
                         Self::sync_blocks(&mut s, session, &listed);
                         Self::retab(&mut s);
+                        self.save(&s);
                     }
                     self.placed.notify_all();
                     if let Some(block) = p["block_id"].as_str() {
@@ -820,9 +1402,9 @@ impl Inner {
                     return;
                 };
                 let mut s = self.lock();
-                if s.terminals.remove(block).is_some() {
+                if let Some(was) = s.terminals.remove(block) {
                     let address = Self::address(&s, block);
-                    Self::emit_terminal(&mut s, "removed", &address, json!({}));
+                    Self::emit_terminal(&mut s, "removed", &address, json!({ "_was": was }));
                 }
                 s.sessions.remove(block);
                 s.placeholders.retain(|b| b != block);
@@ -948,11 +1530,52 @@ impl Inner {
 
     // ---- terminals ---------------------------------------------------------
 
+    /// Environment herdr-core programs rely on, layered over Rex's shell defaults.
+    fn terminal_env(mut options: Value, address: &str) -> Value {
+        if !options["env"].is_object() {
+            options["env"] = json!({});
+        }
+        let cwd = options["cwd"]
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned);
+        if let Some(env) = options["env"].as_object_mut() {
+            for (key, value) in [
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor"),
+                ("TERM_PROGRAM", "ghostty"),
+            ] {
+                env.entry(key.to_owned()).or_insert_with(|| value.into());
+            }
+            env.insert("HC_TERMINAL_ID".into(), address.into());
+            if let Ok(paths) = crate::hc_paths::from_env() {
+                env.insert(
+                    "HC_TERMINAL_SOCKET".into(),
+                    paths.socket.display().to_string().into(),
+                );
+                env.insert("HC_SESSION".into(), paths.session.into());
+            }
+            if let Some(cwd) = cwd {
+                env.insert("PWD".into(), cwd.into());
+            }
+        }
+        options
+    }
+
     /// The block for an address, making a terminal `terminal.run` asked for
     /// if its document hasn't placed it in time.
     fn materialize(&self, address: &str) -> Result<(String, String)> {
-        let deadline = Instant::now() + PLACE_WAIT;
+        self.materialize_after(address, PLACE_WAIT)
+    }
+
+    /// `grace` is the layout system's chance to place a terminal before it
+    /// becomes a detached Rex block. `hc run` without --bg has no such viewer
+    /// and passes zero so quick commands start immediately.
+    fn materialize_after(&self, address: &str, grace: Duration) -> Result<(String, String)> {
+        let deadline = Instant::now() + grace;
         let mut s = self.lock();
+        let canonical = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
+        let address = canonical.as_str();
         loop {
             if let Some(block) = Self::block_of(&s, address) {
                 let session = s
@@ -1003,8 +1626,19 @@ impl Inner {
             .unwrap_or_default();
         let session = Some(s.aliases.rex(space).to_owned())
             .filter(|id| s.views.contains_key(id))
+            .or_else(|| {
+                // Children belong beside the terminal that launched them when
+                // no layout has claimed a space for them yet.
+                let parent = s.terminals.get(address)?["parent"].as_str()?;
+                if parent.contains('/') {
+                    return None;
+                }
+                let key = Self::terminal_key(&s, parent)?;
+                s.sessions.get(&key).cloned()
+            })
             .or_else(|| s.order.first().cloned());
         let spec = run.spec.clone();
+        let env_address = Self::qualified(&s, address);
         drop(s);
         let session = if let Some(session) = session {
             session
@@ -1019,21 +1653,34 @@ impl Inner {
             self.attach_session(&id);
             id
         };
+        let options = Self::terminal_env(spec.options, &env_address);
         let made = self
-            .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": spec.options, "label": spec.label }))
+            .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": options, "label": spec.label }))
             .map_err(|e| translate("session.new_block", &e))?;
         let block = made["block_id"]
             .as_str()
             .ok_or_else(|| anyhow!("session.new_block returned no id"))?
             .to_owned();
-        self.bound(&session, address, &block);
+        if !self.bound(&session, address, &block) {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        }
         Ok((session, block))
     }
 
-    /// Rex made `block` for the terminal Herdr calls `address`.
-    fn bound(&self, session: &str, address: &str, block: &str) {
+    /// Rex made `block` for the terminal Herdr calls `address`. False when it
+    /// was killed while creation was already underway; the orphan is closed.
+    fn bound(&self, session: &str, address: &str, block: &str) -> bool {
         {
             let mut s = self.lock();
+            if s.cancelling.remove(address).is_some() {
+                drop(s);
+                let _ = self.call(
+                    "block.close",
+                    json!({ "session_id": session, "block_id": block }),
+                );
+                self.placed.notify_all();
+                return false;
+            }
             s.aliases.bind(address, block);
             s.sessions.insert(block.to_owned(), session.to_owned());
             // Its block_created may have come first and announced it by its id.
@@ -1045,7 +1692,13 @@ impl Inner {
                 .remove(address)
                 .unwrap_or_else(|| Self::fresh_record(address, &Value::Null, Map::new(), &[], ""));
             if let Some(run) = s.pending.remove(address) {
-                record["labels"] = Value::Object(run.labels);
+                let mut merged = run.labels;
+                if let Some(edited) = record["labels"].as_object() {
+                    for (key, value) in edited {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+                record["labels"] = Value::Object(merged);
             }
             s.terminals.insert(block.to_owned(), record);
             Self::retab(&mut s);
@@ -1053,6 +1706,7 @@ impl Inner {
         }
         self.placed.notify_all();
         self.learn(session, block);
+        true
     }
 
     fn run(self: &Arc<Self>, p: &Value) -> Result<Value> {
@@ -1062,20 +1716,128 @@ impl Inner {
             .flatten()
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect();
-        let cwd = p["cwd"].as_str().unwrap_or_default();
+        let explicit_cwd = p["cwd"].as_str().unwrap_or_default();
+        let cwd = if explicit_cwd.is_empty() && self.endpoint.is_local() {
+            std::env::current_dir()
+                .ok()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        } else {
+            explicit_cwd.to_owned()
+        };
         let mut options = json!({ "cwd": cwd });
-        if !argv.is_empty() {
-            options["command"] = json!(argv);
+        let mut effective_argv = argv.clone();
+        if let Some(line) = p["line"].as_str().filter(|line| !line.is_empty()) {
+            if !argv.is_empty() {
+                return Err(rpc("invalid_params", "give argv or line, not both"));
+            }
+            effective_argv = if cfg!(windows) {
+                vec![
+                    "cmd.exe".into(),
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    line.to_owned(),
+                ]
+            } else {
+                vec!["/bin/sh".into(), "-c".into(), line.to_owned()]
+            };
+            options["command"] = json!(effective_argv);
+        } else if !argv.is_empty() {
+            options["command"] = json!(effective_argv);
         }
-        let label = argv.first().map_or_else(
+        if let Some(env) = p["env"].as_object().filter(|env| !env.is_empty()) {
+            options["env"] = Value::Object(env.clone());
+        }
+        if let Some(size) = p.get("size").filter(|size| size.is_object()) {
+            let cols = size["cols"].as_u64().unwrap_or(200);
+            let rows = size["rows"].as_u64().unwrap_or(120);
+            options["size"] = json!({ "columns": cols, "rows": rows });
+        }
+        // herdr-core terminals stay inspectable after their program exits;
+        // Rex otherwise removes quick commands before hc can read them.
+        options["exit"] = json!({ "on_completion": false });
+        let program_label = effective_argv.first().map_or_else(
             || "shell".to_owned(),
             |a| a.rsplit('/').next().unwrap_or(a).to_owned(),
         );
+        if p["wait"] == true {
+            if !options["env"].is_object() {
+                options["env"] = json!({});
+            }
+            if let Some(env) = options["env"].as_object_mut() {
+                for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
+                    env.entry(pager.to_owned()).or_insert_with(|| "cat".into());
+                }
+            }
+        }
+        let explicit_name = p["name"].as_str().filter(|name| !name.is_empty());
+        if let Some(name) = explicit_name {
+            check_terminal_name(name)?;
+        }
+        let label = explicit_name.unwrap_or(&program_label).to_owned();
         let labels = p["labels"].as_object().cloned().unwrap_or_default();
         let mut s = self.lock();
+        if let Some(name) = explicit_name
+            && s.terminals
+                .values()
+                .any(|t| t["state"] == "live" && t["name"].as_str() == Some(name))
+        {
+            return Err(rpc(
+                "name_taken",
+                format!("a live terminal is already named {name:?}"),
+            ));
+        }
         s.next_pending += 1;
-        let address = format!("r{}", s.next_pending);
-        let record = Self::fresh_record(&address, &json!(label), labels.clone(), &argv, cwd);
+        let address = terminal_address(s.next_pending);
+        let env_address = Self::qualified(&s, &address);
+        let options = Self::terminal_env(options, &env_address);
+        let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
+        let mut record = Self::fresh_record(
+            &address,
+            &record_name,
+            labels.clone(),
+            &effective_argv,
+            &cwd,
+        );
+        record["keep"] = p["keep"].as_bool().unwrap_or(false).into();
+        record["rm"] = p["rm"].as_bool().unwrap_or(false).into();
+        record["notify"] = (!p["no_notify"].as_bool().unwrap_or(false)).into();
+        if p["no_parent"] != true {
+            let explicit = p["parent"].as_str().filter(|parent| !parent.is_empty());
+            let caller = p["caller"].as_str().filter(|caller| !caller.is_empty());
+            if let Some(parent) = explicit {
+                // An explicit parent must be on the machine where the child runs.
+                // Accept this machine's qualified spelling, but never strip an
+                // unrelated machine prefix and accidentally choose a local twin.
+                let own_prefix = (!s.prefix.is_empty()).then_some(s.prefix.as_str());
+                let local = parent
+                    .split_once('/')
+                    .and_then(|(machine, local)| (Some(machine) == own_prefix).then_some(local))
+                    .unwrap_or(parent);
+                let found = Self::terminal_key(&s, local).and_then(|key| {
+                    s.terminals
+                        .get(&key)
+                        .and_then(|record| record["address"].as_str().map(str::to_owned))
+                });
+                let Some(parent) = found else {
+                    return Err(rpc("not_found", format!("no parent terminal {parent}")));
+                };
+                record["parent"] = parent.into();
+            } else if let Some(caller) = caller {
+                if caller.contains('/') {
+                    // A caller on another machine stays qualified, as stock hc keeps it.
+                    record["parent"] = caller.into();
+                } else if let Some(key) = Self::terminal_key(&s, caller)
+                    && let Some(parent_record) = s.terminals.get(&key)
+                    && let Some(parent) = parent_record["address"].as_str()
+                {
+                    record["parent"] = parent.into();
+                }
+            }
+        }
+        record["die_with_parent"] =
+            (!record["parent"].is_null() && !p["outlive_parent"].as_bool().unwrap_or(false)).into();
         // Known by its address until a document or an attach makes its block.
         s.terminals.insert(address.clone(), record.clone());
         s.pending.insert(
@@ -1088,20 +1850,43 @@ impl Inner {
         Self::emit_terminal(&mut s, "created", &address, record.clone());
         let record = Self::shown(&s, record);
         drop(s);
-        // CLI callers may never open a viewer or write a layout. After the same
-        // placement grace as attach(), start their process detached in Rex.
+        // Rex cannot move a block between sessions. Give a layout the same
+        // placement grace as attach(); only a terminal no viewer claims starts
+        // detached, in its space's session.
         let worker = self.clone();
+        let worker_address = address.clone();
         std::thread::spawn(move || {
-            if let Err(e) = worker.materialize(&address) {
-                tracing::debug!("background terminal {address}: {e:#}");
+            if let Err(e) = worker.materialize(&worker_address) {
+                tracing::debug!("background terminal {worker_address}: {e:#}");
+                worker.spawn_failed(&worker_address);
             }
         });
+        if p["wait"] == true {
+            if let Err(error) = self.materialize_after(&address, Duration::ZERO) {
+                let mut s = self.lock();
+                s.pending.remove(&address);
+                if s.terminals.remove(&address).is_some() {
+                    Self::emit_terminal(&mut s, "removed", &address, json!({}));
+                }
+                return Err(error);
+            }
+            let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
+            let wait = self.wait_for(&address, None, None, timeout)?;
+            let mut out = self.record(&address)?;
+            out["wait"] = wait;
+            let output = self.read(&json!({ "terminal": address, "lines": 1000 }))?["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            out["output"] = output_tail(output, &address).into();
+            return Ok(out);
+        }
         Ok(record)
     }
 
     fn record(&self, address: &str) -> Result<Value> {
         let s = self.lock();
-        let key = Self::block_of(&s, address).unwrap_or_else(|| address.to_owned());
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
         s.terminals
             .get(&key)
             .cloned()
@@ -1112,41 +1897,111 @@ impl Inner {
     /// Every terminal record as Herdr sees it (`all`: finished ones too).
     fn records(&self, all: bool) -> Vec<Value> {
         let s = self.lock();
-        s.terminals
+        let mut records: Vec<Value> = s
+            .terminals
             .values()
             .filter(|t| all || t["state"] == "live")
-            .map(|t| Self::shown(&s, t.clone()))
+            .cloned()
+            .collect();
+        records.sort_by_key(|record| {
+            parse_terminal_id(record["address"].as_str().unwrap_or_default()).unwrap_or(u32::MAX)
+        });
+        records
+            .into_iter()
+            .map(|record| Self::shown(&s, record))
             .collect()
     }
 
+    fn spawn_failed(&self, address: &str) {
+        let mut s = self.lock();
+        if s.pending.remove(address).is_none() {
+            return;
+        }
+        if s.terminals.remove(address).is_some() {
+            Self::emit_terminal(&mut s, "removed", address, json!({}));
+            self.save(&s);
+        }
+    }
+
     fn kill(&self, address: &str) -> Result<Value> {
-        let found = {
+        let (public, pending, session_block) = {
             let mut s = self.lock();
-            if s.pending.remove(address).is_some() {
-                s.terminals.remove(address);
-                Self::emit_terminal(&mut s, "removed", address, json!({}));
-                return Ok(json!({}));
+            let Some(key) = Self::terminal_key(&s, address) else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            let Some(record) = s.terminals.get(&key).cloned() else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            let public = Self::shown(&s, record.clone());
+            let pending = s.pending.remove(&key).is_some();
+            if pending {
+                s.cancelling
+                    .retain(|_, since| since.elapsed() < Duration::from_secs(30));
+                s.cancelling.insert(key.clone(), Instant::now());
+                s.terminals.remove(&key);
+                Self::emit_terminal(&mut s, "removed", &key, json!({ "_was": record }));
+                self.save(&s);
+                (public, true, None)
+            } else if public["state"] != "live" {
+                return Ok(public);
+            } else {
+                let backing = s
+                    .sessions
+                    .get(&key)
+                    .map(|session| (session.clone(), key.clone()));
+                (public, false, backing)
             }
-            Self::block_of(&s, address)
-                .and_then(|b| s.sessions.get(&b).map(|session| (session.clone(), b)))
         };
-        let (session, block) =
-            found.ok_or_else(|| rpc("not_found", format!("no terminal {address}")))?;
+        if pending {
+            let mut killed = public;
+            killed["state"] = "finished".into();
+            killed["reason"] = "killed".into();
+            killed["finished_ms"] = now_ms().into();
+            killed["foreground"] = Value::Null;
+            return Ok(killed);
+        }
+        let Some((session, block)) = session_block else {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        };
         self.call(
             "block.close",
             json!({ "session_id": session, "block_id": block }),
         )
         .map_err(|e| translate("block.close", &e))?;
-        Ok(json!({}))
+        let mut killed = public;
+        killed["state"] = "finished".into();
+        killed["reason"] = "killed".into();
+        killed["finished_ms"] = now_ms().into();
+        killed["foreground"] = Value::Null;
+        Ok(killed)
+    }
+
+    fn keep(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let keep = p["keep"].as_bool().unwrap_or(true);
+        let mut s = self.lock();
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
+        let Some(t) = s.terminals.get_mut(&key) else {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        };
+        if t["state"] != "live" {
+            return Err(rpc("invalid_params", "only live terminals can be kept"));
+        }
+        t["keep"] = keep.into();
+        let record = t.clone();
+        Self::emit_terminal(&mut s, "keep", address, json!({ "keep": keep }));
+        self.save(&s);
+        Ok(Self::shown(&s, record))
     }
 
     fn label(&self, p: &Value) -> Result<Value> {
         let address = p["terminal"].as_str().unwrap_or_default();
         let mut s = self.lock();
-        let key = Self::block_of(&s, address).unwrap_or_else(|| address.to_owned());
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
         let Some(t) = s.terminals.get_mut(&key) else {
             return Err(rpc("not_found", format!("no terminal {address}")));
         };
+        let was = t.clone();
         for (k, v) in p["labels"].as_object().into_iter().flatten() {
             if v.is_null() || v.as_str() == Some("") {
                 if let Some(l) = t["labels"].as_object_mut() {
@@ -1161,8 +2016,9 @@ impl Inner {
             &mut s,
             "labels",
             address,
-            json!({ "labels": record["labels"], "record": record }),
+            json!({ "labels": record["labels"], "_was": was }),
         );
+        self.save(&s);
         Ok(Self::shown(&s, record))
     }
 
@@ -1178,16 +2034,322 @@ impl Inner {
             )
             .map_err(|e| translate("terminal.read", &e))?;
         let text = out["content"].as_str().unwrap_or_default();
-        let rows = self
-            .record(address)
-            .ok()
+        let record = self.record(address).ok();
+        let rows = record
+            .as_ref()
             .and_then(|r| r["rows"].as_u64())
-            .unwrap_or(0);
-        let want =
-            usize::try_from(p["lines"].as_u64().unwrap_or(0) + rows.max(1)).unwrap_or(usize::MAX);
+            .filter(|rows| *rows > 0)
+            .unwrap_or(120);
+        let mut wanted_lines = p["lines"].as_u64().unwrap_or(0);
+        if record.as_ref().is_some_and(|r| r["state"] == "finished") {
+            wanted_lines = wanted_lines.min(1000);
+        }
+        let want = usize::try_from(wanted_lines + rows.max(1)).unwrap_or(usize::MAX);
         let lines: Vec<&str> = text.lines().collect();
         let tail = lines[lines.len().saturating_sub(want)..].join("\n");
-        Ok(json!({ "text": tail, "complete": out.get("id").is_none(), "how": "history" }))
+        let complete = out["complete"]
+            .as_bool()
+            .or_else(|| out["truncated"].as_bool().map(|truncated| !truncated))
+            .unwrap_or(true);
+        let how = if wanted_lines == 0 {
+            "screen"
+        } else {
+            "history"
+        };
+        Ok(json!({ "text": tail, "complete": complete, "how": how }))
+    }
+
+    /// Remove a finished terminal from Herdr's registry. Rex owns live ones;
+    /// `terminal.kill` is how they end.
+    fn rm(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let mut s = self.lock();
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
+        let Some(record) = s.terminals.get(&key).cloned() else {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        };
+        if record["state"] == "live" {
+            return Err(rpc("live", format!("{address} is still running")));
+        }
+        let removed = record["address"].as_str().unwrap_or(address).to_owned();
+        let backing = s
+            .sessions
+            .get(&key)
+            .map(|session| (session.clone(), key.clone()));
+        s.terminals.remove(&key);
+        Self::emit_terminal(&mut s, "removed", &removed, json!({ "_was": record }));
+        self.save(&s);
+        drop(s);
+        if let Some((session, block)) = backing {
+            let _ = self.call(
+                "block.close",
+                json!({ "session_id": session, "block_id": block }),
+            );
+        }
+        Ok(json!({ "removed": removed }))
+    }
+
+    fn status_of(&self, address: &str) -> (Option<String>, u64, bool, Option<i64>, bool) {
+        let Ok(record) = self.record(address) else {
+            return (None, 0, false, None, false);
+        };
+        (
+            record["status"]["state"].as_str().map(str::to_owned),
+            record["turn"].as_u64().unwrap_or(0),
+            record["state"] == "finished",
+            record["exit_code"].as_i64(),
+            record["reported"] == true,
+        )
+    }
+
+    /// Poll Rex state for herdr-core's wait shape. Rex already reports program
+    /// status transitions; this only has to notice them for one caller.
+    fn wait_for(
+        &self,
+        address: &str,
+        output: Option<&str>,
+        after_turn: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        let mut saw_working = false;
+        let mut output_tail = String::new();
+        let mut seen = output.map(|_| {
+            self.read(&json!({ "terminal": address, "lines": 1000 }))
+                .ok()
+                .and_then(|r| r["text"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        });
+        loop {
+            let (status, turn, finished, exit_code, reported) = self.status_of(address);
+            if finished {
+                return Ok(json!({
+                    "terminal": address, "ended": true, "reason": "exit",
+                    "status": status, "turn": turn, "exit_code": exit_code,
+                    "signal": null, "children": []
+                }));
+            }
+            if !reported {
+                // herdr-core treats a program that never reports OSC 7501 as
+                // working until it exits; only output/timeout can end its wait.
+            } else if status.as_deref() == Some("working") {
+                saw_working = true;
+            } else if saw_working || after_turn.is_none_or(|before| turn > before) {
+                return Ok(json!({
+                    "terminal": address, "ended": true, "reason": "status",
+                    "status": status, "turn": turn, "exit_code": null,
+                    "signal": null, "children": []
+                }));
+            }
+            if let Some(want) = output {
+                let text = self
+                    .read(&json!({ "terminal": address, "lines": 1000 }))
+                    .ok()
+                    .and_then(|r| r["text"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let new_text = seen
+                    .as_deref()
+                    .map_or(text.as_str(), |before| appended_text(before, &text));
+                let (matched, next_tail) = output_match(&output_tail, new_text, want);
+                output_tail = next_tail;
+                if matched {
+                    let (_, turn, _, _, _) = self.status_of(address);
+                    return Ok(json!({
+                        "terminal": address, "ended": true, "reason": "output",
+                        "status": status, "turn": turn, "exit_code": null,
+                        "signal": null, "children": []
+                    }));
+                }
+                seen = Some(text);
+            }
+            if Instant::now() >= deadline {
+                return Ok(json!({
+                    "terminal": address, "ended": false, "reason": "timeout",
+                    "status": status, "turn": turn, "exit_code": null,
+                    "signal": null, "children": []
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn send_hc(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let text = p["text"].as_str().unwrap_or_default();
+        let (status, turn, finished, _, _) = self.status_of(address);
+        if finished {
+            return Err(rpc("finished", format!("{address} has finished")));
+        }
+        if let Some(only) = p["if"].as_str() {
+            let matches = match only {
+                "working" => status.as_deref() == Some("working"),
+                _ => status.as_deref() != Some("working"),
+            };
+            if !matches {
+                return Err(rpc(
+                    "status_mismatch",
+                    format!(
+                        "{} is {}, not {only}",
+                        address,
+                        status.as_deref().unwrap_or("silent")
+                    ),
+                ));
+            }
+        }
+        if matches!(status.as_deref(), Some("blocked" | "error")) && p["force"] != true {
+            return Err(rpc(
+                "blocked",
+                format!(
+                    "{address} is {}; use force to type anyway",
+                    status.as_deref().unwrap_or("busy")
+                ),
+            ));
+        }
+        let (session, block) = self.materialize(address)?;
+        self.terminal(&session, &block, "write", json!({ "data": text }))
+            .map_err(|e| translate("terminal.send", &e))?;
+        // A paste and its Enter are separate keystrokes in a real terminal.
+        std::thread::sleep(Duration::from_millis(200));
+        self.terminal(&session, &block, "write", json!({ "data": "\r" }))
+            .map_err(|e| translate("terminal.send", &e))?;
+        let wait = if p["wait"] == true {
+            let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
+            Some(self.wait_for(address, None, Some(turn), timeout)?)
+        } else {
+            None
+        };
+        let (now_status, now_turn, _, _, _) = self.status_of(address);
+        let mut out = json!({ "status": now_status, "turn": now_turn, "started": null });
+        if let Some(wait) = wait {
+            out["wait"] = wait;
+        }
+        Ok(out)
+    }
+
+    fn key_bytes(spec: &str) -> Result<Vec<u8>> {
+        let lower = spec.to_ascii_lowercase();
+        let mut parts: Vec<&str> = lower.split('+').collect();
+        let name = parts
+            .pop()
+            .filter(|part| !part.is_empty())
+            .ok_or_else(|| rpc("invalid_params", format!("unknown key {spec:?}")))?;
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        for part in parts {
+            match part {
+                "ctrl" | "control" => ctrl = true,
+                "alt" | "meta" | "opt" => alt = true,
+                "shift" => shift = true,
+                _ => return Err(rpc("invalid_params", format!("unknown key {spec:?}"))),
+            }
+        }
+        let mut bytes = match name {
+            "enter" | "return" => b"\r".to_vec(),
+            "esc" | "escape" => b"\x1b".to_vec(),
+            "tab" => b"\t".to_vec(),
+            "backspace" => b"\x7f".to_vec(),
+            "space" => b" ".to_vec(),
+            "up" => b"\x1b[A".to_vec(),
+            "down" => b"\x1b[B".to_vec(),
+            "right" => b"\x1b[C".to_vec(),
+            "left" => b"\x1b[D".to_vec(),
+            "home" => b"\x1b[H".to_vec(),
+            "end" => b"\x1b[F".to_vec(),
+            "delete" | "del" => b"\x1b[3~".to_vec(),
+            "insert" => b"\x1b[2~".to_vec(),
+            "pageup" | "pgup" => b"\x1b[5~".to_vec(),
+            "pagedown" | "pgdn" => b"\x1b[6~".to_vec(),
+            "f1" => b"\x1bOP".to_vec(),
+            "f2" => b"\x1bOQ".to_vec(),
+            "f3" => b"\x1bOR".to_vec(),
+            "f4" => b"\x1bOS".to_vec(),
+            "f5" => b"\x1b[15~".to_vec(),
+            "f6" => b"\x1b[17~".to_vec(),
+            "f7" => b"\x1b[18~".to_vec(),
+            "f8" => b"\x1b[19~".to_vec(),
+            "f9" => b"\x1b[20~".to_vec(),
+            "f10" => b"\x1b[21~".to_vec(),
+            "f11" => b"\x1b[23~".to_vec(),
+            "f12" => b"\x1b[24~".to_vec(),
+            _ if name.chars().count() == 1 => {
+                let c = name.chars().next().unwrap();
+                let c = if shift { c.to_ascii_uppercase() } else { c };
+                if ctrl && c.is_ascii_lowercase() {
+                    vec![(c as u8) - b'a' + 1]
+                } else {
+                    c.to_string().into_bytes()
+                }
+            }
+            _ => return Err(rpc("invalid_params", format!("unknown key {spec:?}"))),
+        };
+        if alt {
+            bytes.insert(0, 0x1b);
+        }
+        Ok(bytes)
+    }
+
+    fn keys(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let (_, _, finished, _, _) = self.status_of(address);
+        if finished {
+            return Err(rpc("finished", format!("{address} has finished")));
+        }
+        let (session, block) = self.materialize(address)?;
+        for key in p["keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let bytes = Self::key_bytes(key)?;
+            self.terminal(
+                &session,
+                &block,
+                "write",
+                json!({ "data": String::from_utf8_lossy(&bytes) }),
+            )
+            .map_err(|e| translate("terminal.keys", &e))?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (status, turn, _, _, _) = self.status_of(address);
+        Ok(json!({ "status": status, "turn": turn }))
+    }
+
+    fn interrupt(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let reported = self
+            .record(address)
+            .ok()
+            .is_some_and(|r| r["reported"] == true);
+        let key = if reported { "esc" } else { "ctrl+c" };
+        self.keys(&json!({ "terminal": address, "keys": [key] }))?;
+        let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(10.0));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (status, _, finished, _, _) = self.status_of(address);
+            if finished {
+                return Ok(json!({ "outcome": "exited", "key": key }));
+            }
+            if reported && status.as_deref() != Some("working") {
+                return Ok(json!({ "outcome": "stopped", "key": key }));
+            }
+            if Instant::now() >= deadline {
+                return Ok(
+                    json!({ "outcome": if reported { "still_working" } else { "unknown" }, "key": key }),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_hc(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        if address.is_empty() {
+            return Err(rpc("invalid_params", "terminal.wait needs a terminal"));
+        }
+        let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
+        self.wait_for(address, p["output"].as_str(), None, timeout)
     }
 
     // ---- the layout document ----------------------------------------------
@@ -1228,13 +2390,25 @@ impl Inner {
             .collect()
     }
 
-    fn doc_get(&self) -> Value {
+    fn doc_get(&self, p: &Value) -> Result<Value> {
+        if p["name"].as_str() != Some("herdr-app") {
+            return Err(rpc(
+                "unsupported",
+                "Rex backs only the herdr-app layout document",
+            ));
+        }
         let mut s = self.lock();
         Self::changed(&mut s);
-        json!({ "value": s.doc, "version": s.version })
+        Ok(json!({ "value": s.doc, "version": s.version }))
     }
 
     fn doc_set(&self, p: &Value) -> Result<Value> {
+        if p["name"].as_str() != Some("herdr-app") {
+            return Err(rpc(
+                "unsupported",
+                "Rex backs only the herdr-app layout document",
+            ));
+        }
         let _writing = self
             .writing
             .lock()
@@ -1337,17 +2511,49 @@ impl Inner {
             .collect();
         for (address, block) in addresses.iter().zip(ids) {
             match address {
-                Some(address) => self.bound(session, address, block),
+                Some(address) => {
+                    self.bound(session, address, block);
+                }
                 None => self.lock().placeholders.push(block.to_owned()),
             }
         }
     }
 
     fn save(&self, s: &State) {
+        // Keep metadata for terminals missing from one incomplete inventory:
+        // a transient Rex list failure must not erase names across restarts.
+        let mut terminal_meta = s.terminal_meta.clone();
+        terminal_meta.extend(s.terminals.values().filter_map(|record| {
+            let address = record["address"].as_str()?.to_owned();
+            let labels = record["labels"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !matches!(key.as_str(), "herdr.space" | "herdr.tab"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Map<String, Value>>();
+            let mut meta = Map::new();
+            for key in Self::RECORD_META_KEYS {
+                if key == &"labels" {
+                    meta.insert((*key).to_owned(), Value::Object(labels.clone()));
+                } else {
+                    meta.insert((*key).to_owned(), record[*key].clone());
+                }
+            }
+            Some((address, Value::Object(meta)))
+        }));
         let saved = Saved {
+            core: s.core.clone(),
             aliases: s
                 .aliases
                 .to_rex
+                .iter()
+                .map(|(h, r)| (h.clone(), r.clone()))
+                .collect(),
+            terminal_meta,
+            next_terminal: s.next_pending,
+            legacy_aliases: s
+                .legacy_aliases
                 .iter()
                 .map(|(h, r)| (h.clone(), r.clone()))
                 .collect(),
@@ -1355,7 +2561,7 @@ impl Inner {
             mod_panes: s.mod_panes.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
-            let _ = std::fs::write(&self.saved, bytes);
+            let _ = write_atomic(&self.saved, &bytes);
         }
     }
 
@@ -1381,8 +2587,10 @@ impl Inner {
         for rex in stale {
             if let Some(herdr) = s.aliases.to_herdr.remove(&rex) {
                 s.aliases.to_rex.remove(&herdr);
+                s.terminal_meta.remove(&herdr);
             }
         }
+        s.legacy_aliases.retain(|_, rex| live.contains(rex));
         s.extras.retain(|session, _| live.contains(session));
         self.save(&s);
     }
@@ -1395,18 +2603,28 @@ impl Inner {
         address: &str,
         cols: u16,
         rows: u16,
+        observe: bool,
     ) -> Result<Attached> {
+        if self
+            .record(address)
+            .ok()
+            .is_some_and(|record| record["state"] == "finished")
+        {
+            return Err(rpc("finished", format!("{address} has finished")));
+        }
         let (session, block) = self.materialize(address)?;
-        let _ = self.call(
-            "session.own_block",
-            json!({ "session_id": session, "block_ids": [block], "mode": "request" }),
-        );
-        let _ = self.terminal(
-            &session,
-            &block,
-            "resize",
-            json!({ "columns": cols.max(1), "rows": rows.max(1) }),
-        );
+        if !observe {
+            let _ = self.call(
+                "session.own_block",
+                json!({ "session_id": session, "block_ids": [block], "mode": "request" }),
+            );
+            let _ = self.terminal(
+                &session,
+                &block,
+                "resize",
+                json!({ "columns": cols.max(1), "rows": rows.max(1) }),
+            );
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let stopper = Arc::new(Mutex::new(None));
         let (tx, rx) = async_channel::bounded(64);
@@ -1417,6 +2635,7 @@ impl Inner {
                 Channel {
                     session: session.clone(),
                     block: block.clone(),
+                    observe,
                     stop: stop.clone(),
                     stopper: stopper.clone(),
                 },
@@ -1455,11 +2674,29 @@ impl Inner {
                 Stream::Closed(json!({ "reason": "removed" }))
             }
         };
-        let mut conn = match DataConn::open(&self.control, &self.endpoint, session, block) {
+        // Rex permits one data connection to a block per control client, while
+        // herdr-core permits any number of viewers. Give every viewer its own
+        // lightweight control client, kept alive for its data stream's life.
+        let viewer = match Control::connect(&self.endpoint, "Herdr Viewer").and_then(|control| {
+            control.call(
+                "session.bootstrap",
+                json!({ "event_scope": "session", "preferred_session_id": session }),
+                CALL,
+            )?;
+            Ok(control)
+        }) {
+            Ok(control) => control,
+            Err(e) => {
+                tracing::warn!("rex: cannot attach stream client for {block}: {e:#}");
+                let _ = send_terminal_stream(tx, ended(self), stop);
+                return;
+            }
+        };
+        let mut conn = match DataConn::open(&viewer, &self.endpoint, session, block) {
             Ok(conn) => conn,
             Err(e) => {
                 tracing::warn!("rex: cannot stream {block}: {e:#}");
-                let _ = tx.try_send(ended(self));
+                let _ = send_terminal_stream(tx, ended(self), stop);
                 return;
             }
         };
@@ -1474,7 +2711,7 @@ impl Inner {
             let bytes = match conn.read() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
-                    let _ = tx.try_send(ended(self));
+                    let _ = send_terminal_stream(tx, ended(self), stop);
                     break;
                 }
                 Err(e) => {
@@ -1487,7 +2724,7 @@ impl Inner {
                         continue;
                     }
                     tracing::debug!("rex: stream {block} ended: {e:#}");
-                    let _ = tx.try_send(ended(self));
+                    let _ = send_terminal_stream(tx, ended(self), stop);
                     break;
                 }
             };
@@ -1495,7 +2732,7 @@ impl Inner {
                 Ok(pieces) => pieces,
                 Err(e) => {
                     tracing::warn!("rex: bad stream from {block}: {e:#}");
-                    let _ = tx.try_send(Stream::Lost);
+                    let _ = send_terminal_stream(tx, Stream::Lost, stop);
                     break;
                 }
             };
@@ -1504,16 +2741,20 @@ impl Inner {
                     Piece::Snapshot(bytes) => Stream::Snapshot(bytes),
                     Piece::Data(bytes) => Stream::Data(bytes),
                     Piece::ChildExited(why) => {
-                        let _ = tx.try_send(Stream::Closed(
-                            json!({ "reason": "exited", "exit_code": why["exit_code"] }),
-                        ));
+                        let _ = send_terminal_stream(
+                            tx,
+                            Stream::Closed(
+                                json!({ "reason": "exited", "exit_code": why["exit_code"] }),
+                            ),
+                            stop,
+                        );
                         conn.close();
                         return;
                     }
                     // The display follows the size Herdr asks for; colors are Herdr's.
                     Piece::Resize { .. } | Piece::Theme(_) => continue,
                 };
-                if tx.try_send(item).is_err() {
+                if !send_terminal_stream(tx, item, stop) {
                     break;
                 }
             }
@@ -1521,11 +2762,35 @@ impl Inner {
         conn.close();
     }
 
-    fn channel(&self, channel: u32) -> Option<(String, String)> {
+    fn channel(&self, channel: u32) -> Option<(String, String, bool)> {
         self.lock()
             .channels
             .get(&channel)
-            .map(|c| (c.session.clone(), c.block.clone()))
+            .map(|c| (c.session.clone(), c.block.clone(), c.observe))
+    }
+}
+
+/// Sends one terminal-stream item without dropping bytes when a slow hc viewer
+/// has used its credit. The Rex socket's own TCP backpressure is what pauses
+/// the producer; detach or client close still unblocks us through `stop`.
+fn send_terminal_stream(
+    tx: &async_channel::Sender<Stream>,
+    item: Stream,
+    stop: &AtomicBool,
+) -> bool {
+    let mut item = item;
+    loop {
+        if stop.load(Ordering::Relaxed) || tx.is_closed() {
+            return false;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(async_channel::TrySendError::Full(returned)) => {
+                item = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(async_channel::TrySendError::Closed(_)) => return false,
+        }
     }
 }
 
@@ -1558,15 +2823,21 @@ struct Host {
 fn endpoint_candidates(endpoint: &str) -> Vec<String> {
     let endpoint = endpoint.trim();
     if endpoint.contains("://") {
-        vec![endpoint.to_owned()]
-    } else if endpoint
+        return vec![endpoint.to_owned()];
+    }
+    // In hc syntax a bare target or host:port is an SSH destination. Keep the
+    // direct Rex listener forms as fallbacks for people who use Rex's shorter
+    // host syntax; ws://, wss:// and ssh:// remain explicit.
+    let mut out = vec![format!("ssh://{endpoint}")];
+    if endpoint
         .rsplit_once(':')
         .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
     {
-        vec![format!("ws://{endpoint}"), format!("wss://{endpoint}")]
+        out.extend([format!("ws://{endpoint}"), format!("wss://{endpoint}")]);
     } else {
-        vec![format!("wss://{endpoint}")]
+        out.push(format!("wss://{endpoint}"));
     }
+    out
 }
 
 /// What to call a server added by address: its host's first name, or its IP.
@@ -1677,13 +2948,13 @@ impl Hosts {
                 )
             };
             if lost {
-                self.connect(&label, &entry);
+                self.connect(home, &label, &entry);
             }
         }
     }
 
     /// Tries a host's endpoints in order; the first that answers is its server.
-    fn connect(&self, label: &str, entry: &Value) {
+    fn connect(&self, home: &Arc<Inner>, label: &str, entry: &Value) {
         let mut why = String::from("it has no endpoints");
         for endpoint in entry["endpoints"]
             .as_array()
@@ -1704,6 +2975,7 @@ impl Hosts {
                         self.dir.join(format!("rex-{id}.json")),
                         self.hub.clone(),
                         label.to_owned(),
+                        home.lock().core.clone(),
                     )
                 });
                 match opened {
@@ -1781,7 +3053,7 @@ impl Hosts {
         if target.is_empty() {
             return Err(rpc(
                 "bad_request",
-                "Give the Rex server's address: a tailnet name, host:port, or a ws:// or wss:// origin",
+                "Give the machine as an SSH target, or a Rex server address: ssh://, ws:// or wss://",
             ));
         }
         let label = name
@@ -1871,17 +3143,69 @@ impl Link for RexLink {
     fn call_timeout(&self, method: &str, params: Value, _timeout: Duration) -> Result<Value> {
         let address = params["terminal"].as_str().unwrap_or_default();
         match method {
-            "terminal.run" => self.on(&params)?.run(&params),
+            "terminal.run" => {
+                let mut params = params.clone();
+                if params["on"]
+                    .as_str()
+                    .is_some_and(|machine| !machine.is_empty())
+                    && let Some(caller) = params["caller"]
+                        .as_str()
+                        .filter(|caller| !caller.is_empty() && !caller.contains('/'))
+                {
+                    // A bare id names a terminal on the caller's home core, not
+                    // an unrelated twin on the destination machine.
+                    params["caller"] = format!("{}/{caller}", self.core.id).into();
+                }
+                self.on(&params)?.run(&params)
+            }
             "terminal.list" => {
                 let all = params["all"].as_bool().unwrap_or(false);
-                Ok(
-                    json!({ "terminals": self.servers().iter().flat_map(|s| s.records(all)).collect::<Vec<_>>() }),
-                )
+                let servers = if let Some(machine) = params["on"].as_str().filter(|m| !m.is_empty())
+                {
+                    vec![self.hosts.inner(machine)?]
+                } else {
+                    self.servers()
+                };
+                let wanted = params["labels"].as_object().cloned().unwrap_or_default();
+                let matches = |record: &Value| {
+                    wanted
+                        .iter()
+                        .all(|(key, value)| record["labels"][key] == *value)
+                };
+                let terminals: Vec<Value> = servers
+                    .iter()
+                    .flat_map(|s| s.records(all))
+                    .filter(|record| matches(record))
+                    .collect();
+                let hidden_finished = if all {
+                    0
+                } else {
+                    servers
+                        .iter()
+                        .flat_map(|s| s.records(true))
+                        .filter(|record| record["state"] == "finished" && matches(record))
+                        .count()
+                };
+                let machines = if params["on"].as_str().is_some_and(|m| !m.is_empty()) {
+                    Vec::new()
+                } else {
+                    self.hosts.list(&self.home)
+                };
+                Ok(json!({
+                    "terminals": terminals,
+                    "hidden_finished": hidden_finished,
+                    "machines": machines,
+                }))
             }
-            // Rex keeps every terminal until it's closed: keep changes nothing.
-            "terminal.get" | "terminal.keep" => {
+            "terminal.get" => {
                 let (server, local) = self.route(address)?;
                 server.record(local)
+            }
+            "terminal.keep" => {
+                let (server, local) = self.route(address)?;
+                let mut params = params.clone();
+                params["terminal"] = local.into();
+                server.keep(&params)
             }
             "terminal.kill" => {
                 let (server, local) = self.route(address)?;
@@ -1893,13 +3217,23 @@ impl Link for RexLink {
                 params["terminal"] = local.into();
                 server.label(&params)
             }
-            "terminal.read" => {
+            "terminal.read" | "terminal.send" | "terminal.keys" | "terminal.interrupt"
+            | "terminal.wait" | "terminal.rm" => {
                 let (server, local) = self.route(address)?;
                 let mut params = params.clone();
                 params["terminal"] = local.into();
-                server.read(&params)
+                match method {
+                    "terminal.read" => server.read(&params),
+                    "terminal.send" => server.send_hc(&params),
+                    "terminal.keys" => server.keys(&params),
+                    "terminal.interrupt" => server.interrupt(&params),
+                    "terminal.wait" => server.wait_hc(&params),
+                    _ => server.rm(&params),
+                }
             }
-            "doc.get" => Ok(self.on(&params)?.doc_get()),
+            "templates.list" => Ok(json!({ "templates": [] })),
+            "rpc.discover" => Ok(openrpc()),
+            "doc.get" => self.on(&params)?.doc_get(&params),
             "doc.set" => self.on(&params)?.doc_set(&params),
             "machine.list" => Ok(json!({ "machines": self.hosts.list(&self.home) })),
             "machine.add" => self.hosts.add(
@@ -1916,14 +3250,34 @@ impl Link for RexLink {
                 params["new_name"].as_str().unwrap_or_default(),
             ),
             "server.status" => {
-                let version = self
+                let rex_version = self
                     .home
                     .call("server.version", json!({}))
                     .ok()
-                    .and_then(|v| v["rex_version"].as_str().map(|v| format!("rex {v}")));
-                Ok(
-                    json!({ "version": version, "installed_by": "rex", "backend": "rex", "endpoint": self.home.endpoint.origin }),
-                )
+                    .and_then(|v| v["rex_version"].as_str().map(str::to_owned));
+                let terminals: Vec<Value> = self
+                    .servers()
+                    .iter()
+                    .flat_map(|s| s.records(true))
+                    .collect();
+                let live = terminals.iter().filter(|t| t["state"] == "live").count();
+                let finished = terminals.len().saturating_sub(live);
+                Ok(json!({
+                    "core": self.core.clone(),
+                    "version": hc::VERSION,
+                    "pid": std::process::id(),
+                    "uptime_ms": self.started.elapsed().as_millis(),
+                    "holder": null,
+                    "holders": [],
+                    "live": live,
+                    "finished": finished,
+                    "installed_by": "rex",
+                    "keeps_running_after_logout": null,
+                    "logout_linger_user": null,
+                    "backend": "rex",
+                    "rex_version": rex_version,
+                    "endpoint": self.home.endpoint.origin,
+                }))
             }
             other => Err(rpc(
                 "unsupported",
@@ -1932,23 +3286,66 @@ impl Link for RexLink {
         }
     }
 
-    fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+    fn subscribe(&self, params: &Value) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+        let canonical = |address: &str, unresolved_machine_parent: bool| -> Result<String> {
+            let (server, local) = self.route(address)?;
+            match server.record(local) {
+                Ok(record) => Ok(record["address"].as_str().unwrap_or(address).to_owned()),
+                // Child events can name a parent on another machine. That parent
+                // need not exist here, so children_of keeps the qualified spelling;
+                // a terminal filter itself must resolve now or it would never match.
+                Err(_) if unresolved_machine_parent && address.contains('/') => {
+                    Ok(address.to_owned())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let filter = EventFilter {
+            terminal: params["terminal"]
+                .as_str()
+                .filter(|terminal| !terminal.is_empty())
+                .map(|address| canonical(address, false))
+                .transpose()?,
+            children_of: params["children_of"]
+                .as_str()
+                .filter(|terminal| !terminal.is_empty())
+                .map(|address| canonical(address, true))
+                .transpose()?,
+            labels: params["labels"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                .collect(),
+            docs: params["docs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        };
         let (tx, rx) = async_channel::unbounded();
+        let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         // Subscribed first: whatever changes while the snapshot is read comes after its seq.
         let seq = {
             let mut hub = self
                 .hub
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            hub.subscribers.push(tx);
+            hub.subscribers.push(Subscriber {
+                channel,
+                tx,
+                filter: filter.clone(),
+            });
             hub.seq
         };
         let terminals: Vec<Value> = self
             .servers()
             .iter()
             .flat_map(|s| s.records(true))
+            .filter(|record| filter.wants_terminals() && filter.matches_record(record))
             .collect();
-        let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         Ok((
             channel,
             rx,
@@ -1956,10 +3353,17 @@ impl Link for RexLink {
         ))
     }
 
-    fn attach(&self, terminal: &str, cols: u16, rows: u16, _display: Value) -> Result<Attached> {
+    fn attach(
+        &self,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        _display: Value,
+        observe: bool,
+    ) -> Result<Attached> {
         let (server, local) = self.route(terminal)?;
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
-        let attached = server.attach(channel, local, cols, rows)?;
+        let attached = server.attach(channel, local, cols, rows, observe)?;
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1969,7 +3373,7 @@ impl Link for RexLink {
 
     fn input(&self, channel: u32, bytes: &[u8]) {
         if let Some(server) = self.channel(channel)
-            && let Some((session, block)) = server.channel(channel)
+            && let Some((session, block, false)) = server.channel(channel)
         {
             server.send(Input::Write {
                 session,
@@ -1986,7 +3390,7 @@ impl Link for RexLink {
 
     fn resize(&self, channel: u32, cols: u16, rows: u16) {
         if let Some(server) = self.channel(channel)
-            && let Some((session, block)) = server.channel(channel)
+            && let Some((session, block, false)) = server.channel(channel)
         {
             server.send(Input::Resize {
                 session,
@@ -2003,13 +3407,18 @@ impl Link for RexLink {
     fn focus(&self, channel: u32, focused: bool) {
         if focused
             && let Some(server) = self.channel(channel)
-            && let Some((session, block)) = server.channel(channel)
+            && let Some((session, block, false)) = server.channel(channel)
         {
             server.send(Input::Focus { session, block });
         }
     }
 
     fn detach(&self, channel: u32) {
+        self.hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
+            .retain(|subscriber| subscriber.channel != channel);
         let Some(server) = self
             .routes
             .lock()
@@ -2040,5 +3449,69 @@ impl Link for RexLink {
         for server in self.servers() {
             server.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_ids_use_the_stock_encoding() {
+        for (n, address) in [
+            (1, "t1"),
+            (9, "t9"),
+            (10, "t10"),
+            (20, "t1b"),
+            (280, "t100"),
+        ] {
+            assert_eq!(terminal_address(n), address);
+            assert_eq!(parse_terminal_id(address), Some(n));
+        }
+        assert!(terminal_id_shaped("t9zzzzzzzzzz"));
+    }
+
+    #[test]
+    fn output_match_spans_poll_fragments() {
+        let (found, tail) = output_match("", "abc", "cdef");
+        assert!(!found);
+        let (found, _) = output_match(&tail, "def", "cdef");
+        assert!(found);
+    }
+
+    #[test]
+    fn redrawn_output_is_not_treated_as_appended() {
+        assert_eq!(appended_text("old prompt$", "rewritten prompt$"), "");
+    }
+
+    #[test]
+    fn event_filter_hears_departing_matches() {
+        let filter = EventFilter {
+            labels: BTreeMap::from([("test.event".into(), "mine".into())]),
+            ..EventFilter::default()
+        };
+        let mut event = json!({
+            "type": "labels",
+            "terminal": "t1",
+            "_record": { "address": "t1", "labels": {} },
+            "_was": { "address": "t1", "labels": { "test.event": "mine" } },
+        });
+        assert!(filter.matches_event(&event));
+        assert!(!filter.matches_now(&event));
+        assert!(filter.matches_before(&event));
+        event["_record"]["labels"]["test.event"] = "mine".into();
+        event["_was"]["labels"] = json!({});
+        assert!(filter.matches_now(&event));
+        assert!(!filter.matches_before(&event));
+    }
+
+    #[test]
+    fn event_filter_matches_named_documents() {
+        let filter = EventFilter {
+            docs: vec!["herdr-*".into()],
+            ..EventFilter::default()
+        };
+        let event = json!({ "type": "doc", "data": { "name": "herdr-app" } });
+        assert!(filter.matches_event(&event));
     }
 }

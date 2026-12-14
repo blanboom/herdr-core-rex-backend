@@ -11,10 +11,11 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_typ
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,11 +48,30 @@ const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// Where the Rex server listens.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Endpoint {
-    /// `unix:///path/server.sock`, `ws://host:port` or `wss://host:port`.
+    /// `unix:///path/server.sock`, `npipe:////./pipe/rex-<SID>`, `ssh://[user@]host[:port][/socket]`, `ws://host:port` or `wss://host:port`.
     pub origin: String,
 }
 
 impl Endpoint {
+    pub fn is_local(&self) -> bool {
+        if self.origin.starts_with("unix://") || self.origin.starts_with("npipe://") {
+            return true;
+        }
+        if !self.origin.starts_with("ws://") && !self.origin.starts_with("wss://") {
+            return false;
+        }
+        Url::parse(&self.origin)
+            .ok()
+            .and_then(|url| {
+                url.host().map(|host| match host {
+                    Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                    Host::Ipv4(ip) => ip.is_loopback(),
+                    Host::Ipv6(ip) => ip.is_loopback(),
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// `configured` (settings.json `rex_server`: a socket path or origin), else
     /// `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock`
     /// (`/run/user/<uid>/rex/server.sock` without it). An empty value counts as
@@ -95,11 +115,49 @@ impl Endpoint {
                 origin: format!("unix://{path}"),
             });
         }
+        if let Some(rest) = value.strip_prefix("npipe://") {
+            ensure!(
+                rest.starts_with("//./pipe/") || rest.starts_with("//?/pipe/"),
+                "a Rex named pipe endpoint is npipe:////./pipe/NAME"
+            );
+            let name = rest.rsplit('/').next().unwrap_or_default();
+            ensure!(
+                !name.is_empty() && !name.contains(['/', '\\']),
+                "a Rex named pipe endpoint needs a non-empty pipe name"
+            );
+            return Ok(Endpoint {
+                origin: format!("npipe://{rest}"),
+            });
+        }
+        if value.starts_with(r"\\.\pipe\") || value.starts_with(r"\\?\pipe\") {
+            let name = value.rsplit('\\').next().unwrap_or_default();
+            ensure!(
+                !name.is_empty() && !name.contains(['/', '\\']),
+                "a Rex named pipe needs a non-empty pipe name"
+            );
+            return Ok(Endpoint {
+                origin: format!("npipe://{}", value.replace('\\', "/")),
+            });
+        }
         let mut url =
             Url::parse(value).with_context(|| format!("not a Rex server address: {value}"))?;
+        if url.scheme() == "ssh" {
+            ensure!(url.host().is_some(), "the Rex SSH address has no host");
+            ensure!(
+                url.password().is_none(),
+                "the Rex SSH address must not contain a password; use SSH keys or an agent"
+            );
+            ensure!(
+                url.query().is_none() && url.fragment().is_none(),
+                "the Rex SSH address must not have a query or fragment"
+            );
+            return Ok(Endpoint {
+                origin: url.to_string(),
+            });
+        }
         ensure!(
             matches!(url.scheme(), "http" | "https" | "ws" | "wss"),
-            "a Rex server address is a socket path or a unix://, ws://, wss://, http:// or https:// origin"
+            "a Rex server address is a socket path or a unix://, npipe://, ssh://, ws://, wss://, http:// or https:// endpoint"
         );
         ensure!(url.host().is_some(), "the Rex server address has no host");
         ensure!(
@@ -132,12 +190,23 @@ impl Endpoint {
             matches!(path, "/api/control" | "/api/data"),
             "not a Rex WebSocket path: {path}"
         );
-        Ok(if self.origin.starts_with("unix://") {
-            // Over a Unix socket the host only names the Host header.
-            format!("ws://rex{path}")
-        } else {
-            format!("{}{path}", self.origin)
-        })
+        Ok(
+            if self.origin.starts_with("unix://")
+                || self.origin.starts_with("npipe://")
+                || self.origin.starts_with("ssh://")
+            {
+                // Over a Unix socket the host only names the Host header.
+                format!("ws://rex{path}")
+            } else {
+                format!("{}{path}", self.origin)
+            },
+        )
+    }
+
+    fn pipe_path(&self) -> Option<PathBuf> {
+        self.origin
+            .strip_prefix("npipe://")
+            .map(|rest| PathBuf::from(rest.replace('/', "\\")))
     }
 
     /// Opens the transport, bounded by `timeout` (DNS, connect, TLS).
@@ -155,6 +224,21 @@ impl Endpoint {
             }
             #[cfg(not(unix))]
             bail!("Unix sockets are not supported here: {path}");
+        }
+        if let Some(path) = self.pipe_path() {
+            #[cfg(windows)]
+            {
+                let stream = RexStream::Pipe(crate::ipc::connect(&path)?);
+                return Ok(stream);
+            }
+            #[cfg(not(windows))]
+            bail!(
+                "Windows named pipes are not supported here: {}",
+                path.display()
+            );
+        }
+        if self.origin.starts_with("ssh://") {
+            return connect_ssh(&self.origin, deadline);
         }
         let url = Url::parse(&self.origin).context("bad Rex server address")?;
         let port = url
@@ -209,22 +293,65 @@ fn discover_from(
     if let Some(value) = set(env) {
         return Endpoint::parse(value).context("REX_SERVER");
     }
-    let runtime = match runtime_dir.filter(|dir| !dir.as_os_str().is_empty()) {
-        Some(dir) => {
+    #[cfg(windows)]
+    {
+        let _ = (runtime_dir, uid);
+        let sid = crate::ipc::owner_sid()
+            .context("cannot identify this Windows account for the Rex pipe")?;
+        return Endpoint::parse(&format!(r"\\.\pipe\rex-{sid}"));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(dir) = std::env::var_os("REX_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
             ensure!(
                 dir.is_absolute(),
-                "XDG_RUNTIME_DIR must be an absolute path"
+                "REX_RUNTIME_DIR must be an absolute path"
             );
-            dir
+            let path = dir.join("server.sock");
+            let path = path.to_str().context("the Rex socket path is not UTF-8")?;
+            return Endpoint::parse(path);
         }
-        None => PathBuf::from(format!(
-            "/run/user/{}",
-            uid.context("cannot find the Rex server: no XDG_RUNTIME_DIR")?
-        )),
-    };
-    let path = runtime.join("rex").join("server.sock");
-    let path = path.to_str().context("the Rex socket path is not UTF-8")?;
-    Endpoint::parse(path)
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (runtime_dir, uid);
+            let home =
+                std::env::home_dir().context("cannot find the Rex server: no home directory")?;
+            let path = home.join("Library/Application Support/rex/server.sock");
+            let path = path.to_str().context("the Rex socket path is not UTF-8")?;
+            return Endpoint::parse(path);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(dir) = runtime_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+                ensure!(
+                    dir.is_absolute(),
+                    "XDG_RUNTIME_DIR must be an absolute path"
+                );
+                let path = dir.join("rex").join("server.sock");
+                let path = path.to_str().context("the Rex socket path is not UTF-8")?;
+                return Endpoint::parse(path);
+            }
+            if let Some(uid) = uid {
+                let user_run = PathBuf::from(format!("/run/user/{uid}"));
+                if user_run.is_dir() {
+                    let path = user_run.join("rex/server.sock");
+                    let path = path.to_str().context("the Rex socket path is not UTF-8")?;
+                    return Endpoint::parse(path);
+                }
+            }
+            let state = std::env::var_os("XDG_STATE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
+                .context("cannot find the Rex server: no state directory")?;
+            let path = state.join("rex/run/server.sock");
+            let path = path.to_str().context("the Rex socket path is not UTF-8")?;
+            Endpoint::parse(path)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -291,6 +418,239 @@ fn connect_tcp(addresses: Vec<SocketAddr>, deadline: Instant) -> Result<TcpStrea
     }
 }
 
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(a), Some(b)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((a << 4) | b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+pub(crate) struct SshStream {
+    tcp: TcpStream,
+    child: Child,
+}
+
+impl Drop for SshStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Read for SshStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for SshStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+fn ssh_parts(origin: &str) -> Result<(String, Option<u16>, Option<String>)> {
+    let url = Url::parse(origin).context("bad Rex SSH address")?;
+    ensure!(url.scheme() == "ssh", "not a Rex SSH address: {origin}");
+    let host = url.host().context("the Rex SSH address has no host")?;
+    let host = match host {
+        Host::Ipv6(ip) => format!("[{ip}]"),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Domain(name) => name.to_owned(),
+    };
+    let user = percent_decode(url.username());
+    let destination = if user.is_empty() {
+        host
+    } else {
+        format!("{user}@{host}")
+    };
+    let socket = match url.path() {
+        "" | "/" => None,
+        path => Some(percent_decode(path)),
+    };
+    Ok((destination, url.port(), socket))
+}
+
+fn remote_rex_command(socket: Option<&str>, posix: bool) -> String {
+    let options = socket.map_or(String::new(), |socket| {
+        format!(" -S {}", shell_quote(socket))
+    });
+    if !posix {
+        return format!("rex{options} __internal dial-stdio");
+    }
+    format!(
+        "if command -v rex >/dev/null 2>&1; then exec rex{options} __internal dial-stdio; elif [ -x \"$HOME/.local/bin/rex\" ]; then exec \"$HOME/.local/bin/rex\"{options} __internal dial-stdio; else exec rex{options} __internal dial-stdio; fi"
+    )
+}
+
+fn spawn_ssh(origin: &str, posix: bool, timeout: Duration) -> Result<Child> {
+    let (destination, port, socket) = ssh_parts(origin)?;
+    let seconds = timeout.as_secs().clamp(1, 30).to_string();
+    let mut command = Command::new("ssh");
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg(format!("ConnectTimeout={seconds}"));
+    if let Some(port) = port {
+        command.arg("-p").arg(port.to_string());
+    }
+    command
+        .arg(destination)
+        .arg(remote_rex_command(socket.as_deref(), posix))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .context("cannot run ssh (OpenSSH must be installed)")
+}
+
+fn copy_io(mut reader: impl Read, mut writer: impl Write) -> io::Result<u64> {
+    // std::io::copy may choose a zero-copy path between sockets and pipes on
+    // Linux. That path can block forever for SSH stdio, so copy explicitly.
+    let mut total = 0;
+    let mut buf = [0u8; 16384];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                writer.write_all(&buf[..n])?;
+                total += n as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn relay_ssh(mut child: Child, deadline: Instant) -> Result<SshStream> {
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("cannot reserve an SSH relay port")?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let mut token = [0u8; 32];
+    getrandom::fill(&mut token).context("cannot make the SSH relay token")?;
+    let mut stdin = child.stdin.take().context("ssh has no stdin pipe")?;
+    let mut stdout = child.stdout.take().context("ssh has no stdout pipe")?;
+    std::thread::Builder::new()
+        .name("rex-ssh-relay".into())
+        .spawn(move || {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                match listener.accept() {
+                    Ok((mut incoming, _)) => {
+                        tracing::debug!("rex ssh relay accepted");
+                        let mut offered = [0u8; 32];
+                        let _ = incoming.set_read_timeout(Some(Duration::from_secs(2)));
+                        if incoming.read_exact(&mut offered).is_err() || offered != token {
+                            continue;
+                        }
+                        let _ = incoming.set_read_timeout(None);
+                        let _ = incoming.set_nodelay(true);
+                        tracing::debug!("rex ssh relay token accepted");
+                        let mut incoming_read = match incoming.try_clone() {
+                            Ok(copy) => copy,
+                            Err(_) => break,
+                        };
+                        std::thread::spawn(move || {
+                            let copied = copy_io(&mut incoming_read, &mut stdin);
+                            tracing::debug!("rex ssh relay input copy ended: {copied:?}");
+                        });
+                        std::thread::spawn(move || {
+                            let copied = copy_io(&mut stdout, &mut incoming);
+                            tracing::debug!("rex ssh relay output copy ended: {copied:?}");
+                        });
+                        break;
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= until {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })?;
+    let tcp = TcpStream::connect_timeout(&address, remaining(deadline)?)
+        .context("cannot connect to the SSH relay")?;
+    (&tcp).write_all(&token)?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(remaining(deadline)?))?;
+    tcp.set_write_timeout(Some(remaining(deadline)?))?;
+    Ok(SshStream { tcp, child })
+}
+
+fn connect_ssh_once(origin: &str, posix: bool, deadline: Instant) -> Result<RexStream> {
+    // Always speak to Rex through the authenticated ssh process; forwarding its
+    // socket to a local TCP port would expose terminal control to other users.
+    let child = spawn_ssh(origin, posix, remaining(deadline)?)?;
+    tracing::debug!("rex ssh child spawned for {origin}");
+    relay_ssh(child, deadline).map(|stream| {
+        let stream = RexStream::Ssh(Box::new(stream));
+        let _ = stream.set_read_timeout(Some(
+            remaining(deadline).unwrap_or(Duration::from_millis(1)),
+        ));
+        let _ = stream.set_write_timeout(Some(
+            remaining(deadline).unwrap_or(Duration::from_millis(1)),
+        ));
+        stream
+    })
+}
+
+fn connect_ssh(origin: &str, deadline: Instant) -> Result<RexStream> {
+    match connect_ssh_once(origin, true, deadline) {
+        Ok(mut stream) => {
+            // POSIX shell commands fail immediately on a Windows SSH server. Give
+            // the first process a moment to prove that it died, then retry the
+            // command without POSIX shell syntax. A server that needs longer to
+            // autostart keeps the first process alive, so this costs nothing.
+            std::thread::sleep(Duration::from_millis(100));
+            if let RexStream::Ssh(ssh) = &mut stream {
+                match ssh.child.try_wait() {
+                    Ok(Some(status)) if !status.success() => {
+                        connect_ssh_once(origin, false, deadline)
+                    }
+                    _ => Ok(stream),
+                }
+            } else {
+                Ok(stream)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Verifies against the system's roots, loaded once.
 fn tls_config() -> Result<Arc<ClientConfig>> {
     static CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> = OnceLock::new();
@@ -319,6 +679,9 @@ pub(crate) enum RexStream {
     Unix(UnixStream),
     Tcp(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Ssh(Box<SshStream>),
+    #[cfg(windows)]
+    Pipe(crate::ipc::Stream),
 }
 
 impl RexStream {
@@ -328,6 +691,9 @@ impl RexStream {
             RexStream::Unix(_) => None,
             RexStream::Tcp(s) => Some(s),
             RexStream::Tls(s) => Some(&s.sock),
+            RexStream::Ssh(s) => Some(&s.tcp),
+            #[cfg(windows)]
+            RexStream::Pipe(_) => None,
         }
     }
 
@@ -351,6 +717,8 @@ impl RexStream {
         match self {
             #[cfg(unix)]
             RexStream::Unix(s) => s.set_nonblocking(nonblocking),
+            #[cfg(windows)]
+            RexStream::Pipe(s) => s.set_nonblocking(nonblocking),
             _ => self
                 .tcp()
                 .map_or(Ok(()), |s| s.set_nonblocking(nonblocking)),
@@ -374,6 +742,9 @@ impl Read for RexStream {
             RexStream::Unix(s) => s.read(buf),
             RexStream::Tcp(s) => s.read(buf),
             RexStream::Tls(s) => s.read(buf),
+            RexStream::Ssh(s) => s.read(buf),
+            #[cfg(windows)]
+            RexStream::Pipe(s) => s.read(buf),
         }
     }
 }
@@ -385,6 +756,9 @@ impl Write for RexStream {
             RexStream::Unix(s) => s.write(buf),
             RexStream::Tcp(s) => s.write(buf),
             RexStream::Tls(s) => s.write(buf),
+            RexStream::Ssh(s) => s.write(buf),
+            #[cfg(windows)]
+            RexStream::Pipe(s) => s.write(buf),
         }
     }
 
@@ -394,6 +768,9 @@ impl Write for RexStream {
             RexStream::Unix(s) => s.flush(),
             RexStream::Tcp(s) => s.flush(),
             RexStream::Tls(s) => s.flush(),
+            RexStream::Ssh(s) => s.flush(),
+            #[cfg(windows)]
+            RexStream::Pipe(s) => s.flush(),
         }
     }
 }
@@ -973,6 +1350,7 @@ pub(crate) mod tests {
             ("wss://[::1]:456/", "wss://[::1]:456"),
             ("wss://rex.example:443", "wss://rex.example"),
             ("  /tmp/rex.sock  ", "unix:///tmp/rex.sock"),
+            (r"\\.\pipe\rex-test", "npipe:////./pipe/rex-test"),
         ] {
             assert_eq!(Endpoint::parse(input).unwrap().origin, origin, "{input}");
         }
@@ -992,6 +1370,26 @@ pub(crate) mod tests {
             "https://exa\nmple.com",
         ] {
             assert!(Endpoint::parse(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_websockets_count_as_local() {
+        for (origin, local) in [
+            ("unix:///tmp/rex.sock", true),
+            ("npipe:////./pipe/rex-test", true),
+            ("ws://localhost:1234", true),
+            ("ws://127.0.0.1:42", true),
+            ("wss://[::1]:456", true),
+            ("wss://rex.example", false),
+            ("ssh://example.com", false),
+            ("ssh://alice@localhost", false),
+        ] {
+            assert_eq!(
+                Endpoint::parse(origin).unwrap().is_local(),
+                local,
+                "{origin}"
+            );
         }
     }
 
@@ -1035,18 +1433,36 @@ pub(crate) mod tests {
                 .origin,
             "unix:///run/user/7/rex/server.sock"
         );
+        // /run/user/<uid> is used only when the OS actually created it;
+        // containers commonly have no such directory, where Rex falls back
+        // to the per-account state directory instead.
+        let home = std::env::home_dir().unwrap();
+        let state = format!(
+            "unix://{}",
+            home.join(".local/state/rex/run/server.sock").display()
+        );
+        let runtime_1000 = if PathBuf::from("/run/user/1000").is_dir() {
+            "unix:///run/user/1000/rex/server.sock"
+        } else {
+            &state
+        };
         assert_eq!(
             discover_from(None, None, None, Some(1000)).unwrap().origin,
-            "unix:///run/user/1000/rex/server.sock"
+            runtime_1000
         );
+        let runtime_5 = if PathBuf::from("/run/user/5").is_dir() {
+            "unix:///run/user/5/rex/server.sock"
+        } else {
+            &state
+        };
         assert_eq!(
             discover_from(None, None, Some(PathBuf::new()), Some(5))
                 .unwrap()
                 .origin,
-            "unix:///run/user/5/rex/server.sock"
+            runtime_5
         );
         assert!(discover_from(None, None, Some(PathBuf::from("relative")), Some(5)).is_err());
-        assert!(discover_from(None, None, None, None).is_err());
+        assert_eq!(discover_from(None, None, None, None).unwrap().origin, state);
         // A bad configured value is an error, not a silent fallback.
         assert!(discover_from(Some("ftp://x"), Some("/b.sock"), run, Some(7)).is_err());
     }

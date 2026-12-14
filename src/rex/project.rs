@@ -77,6 +77,12 @@ pub struct Aliases {
 
 impl Aliases {
     pub fn bind(&mut self, herdr: &str, rex: &str) {
+        if let Some(previous) = self.to_herdr.get(rex).cloned() {
+            self.to_rex.remove(&previous);
+        }
+        if let Some(previous) = self.to_rex.get(herdr).cloned() {
+            self.to_herdr.remove(&previous);
+        }
         self.to_rex.insert(herdr.to_owned(), rex.to_owned());
         self.to_herdr.insert(rex.to_owned(), herdr.to_owned());
     }
