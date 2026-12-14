@@ -117,6 +117,30 @@ pub fn remote_name(name: &str) -> Result<String> {
     Ok(format!("{stem}-{}{ext}", random_hex()?))
 }
 
+/// The endpoint-specific upload namespace. Rex terminal ids restart at t1 on
+/// every server, so the terminal id alone is not unique across two local
+/// endpoints or two Rex servers reached through the same SSH account.
+pub fn namespace(saved_file: &Path) -> String {
+    let stem = saved_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("core");
+    let hash = stem.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    let safe: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(24)
+        .collect();
+    let safe = safe.trim_matches('-');
+    if safe.is_empty() {
+        format!("core-{hash:016x}")
+    } else {
+        format!("{safe}-{hash:016x}")
+    }
+}
+
 pub fn check_remote_parts(terminal: &str, filename: &str) -> Result<()> {
     ensure_terminal(terminal)?;
     ensure!(
@@ -172,5 +196,20 @@ mod tests {
         assert!(name.len() <= 255, "{}", name.len());
         assert!(name.ends_with(".png"));
         check_remote_parts("t1", &name).unwrap();
+    }
+
+    #[test]
+    fn upload_namespaces_are_safe_and_endpoint_specific() {
+        let a = namespace(Path::new("/state/aaaaaaaaaaaaaaaa.json"));
+        let b = namespace(Path::new("/state/rex-host-one.json"));
+        assert_ne!(a, b);
+        for value in [a, b] {
+            assert!(value.len() <= 42);
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            );
+        }
     }
 }

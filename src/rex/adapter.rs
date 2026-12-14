@@ -2394,13 +2394,19 @@ impl Inner {
         let path = if self.endpoint.origin.starts_with("ssh://") {
             let filename = put::remote_name(name)
                 .map_err(|e| rpc("internal", format!("cannot name the remote file: {e:#}")))?;
-            super::transport::write_ssh_file(&self.endpoint.origin, &terminal, &filename, &bytes)
-                .map_err(|e| {
-                    rpc(
-                        "unavailable",
-                        format!("cannot write the file on the terminal's machine: {e:#}"),
-                    )
-                })?
+            super::transport::write_ssh_file(
+                &self.endpoint.origin,
+                &self.put_namespace(),
+                &terminal,
+                &filename,
+                &bytes,
+            )
+            .map_err(|e| {
+                rpc(
+                    "unavailable",
+                    format!("cannot write the file on the terminal's machine: {e:#}"),
+                )
+            })?
         } else if self.endpoint.is_local() {
             let root = self.files_root();
             put::stage_local(&root, &terminal, name, &bytes)
@@ -2416,11 +2422,16 @@ impl Inner {
         Ok(json!({ "path": path, "bytes": bytes.len() }))
     }
 
+    fn put_namespace(&self) -> String {
+        put::namespace(&self.saved)
+    }
+
     fn files_root(&self) -> std::path::PathBuf {
         self.saved
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("files")
+            .join(self.put_namespace())
     }
 
     /// Removes staged files whose terminal record has gone. Cleanup is best
@@ -2430,7 +2441,11 @@ impl Inner {
             return;
         }
         if self.endpoint.origin.starts_with("ssh://") {
-            if let Err(error) = super::transport::remove_ssh_tree(&self.endpoint.origin, terminal) {
+            if let Err(error) = super::transport::remove_ssh_tree(
+                &self.endpoint.origin,
+                &self.put_namespace(),
+                terminal,
+            ) {
                 tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
             }
         } else if self.endpoint.is_local() {

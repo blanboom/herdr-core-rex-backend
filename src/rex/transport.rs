@@ -659,14 +659,16 @@ fn connect_ssh(origin: &str, deadline: Instant) -> Result<RexStream> {
 /// fail but can never overwrite another upload.
 pub(crate) fn write_ssh_file(
     origin: &str,
+    namespace: &str,
     terminal: &str,
     filename: &str,
     bytes: &[u8],
 ) -> Result<String> {
+    crate::rex::put::check_remote_parts(namespace, "file")?;
     crate::rex::put::check_remote_parts(terminal, filename)?;
     let (destination, port, _) = ssh_parts(origin)?;
     let script = format!(
-        "dir=\"$HOME/.local/state/herdr-rex-bridge/files/{terminal}\"; umask 077; mkdir -p \"$dir\" || exit 1; set -C; cat > \"$dir/{filename}\" && printf '%s\\n' \"$dir/{filename}\""
+        "dir=\"$HOME/.local/state/herdr-rex-bridge/files/{namespace}/{terminal}\"; umask 077; mkdir -p \"$dir\" || exit 1; set -C; cat > \"$dir/{filename}\" && printf '%s\\n' \"$dir/{filename}\""
     );
     // OpenSSH uses the account's login shell for the remote command. POSIX
     // syntax is not valid in Fish and other non-POSIX login shells, so run the
@@ -679,7 +681,7 @@ pub(crate) fn write_ssh_file(
     }
 
     let script = format!(
-        "$ErrorActionPreference='Stop'; $dir = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{terminal}'; [System.IO.Directory]::CreateDirectory($dir) | Out-Null; $path = Join-Path $dir '{filename}'; $stdin = [Console]::OpenStandardInput(); $file = [System.IO.File]::Open($path,[System.IO.FileMode]::CreateNew,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None); try {{ $stdin.CopyTo($file) }} finally {{ $file.Dispose() }}; [Console]::Out.WriteLine($path)"
+        "$ErrorActionPreference='Stop'; $dir = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{namespace}\\{terminal}'; [System.IO.Directory]::CreateDirectory($dir) | Out-Null; $path = Join-Path $dir '{filename}'; $stdin = [Console]::OpenStandardInput(); $file = [System.IO.File]::Open($path,[System.IO.FileMode]::CreateNew,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None); try {{ $stdin.CopyTo($file) }} finally {{ $file.Dispose() }}; [Console]::Out.WriteLine($path)"
     );
     let windows = powershell_command(&script);
     ssh_file_command(&destination, port, &windows, bytes)?
@@ -689,17 +691,19 @@ pub(crate) fn write_ssh_file(
 
 /// Removes one terminal's staged files on an SSH machine. Missing files are a
 /// successful cleanup; failure only means the machine could not be cleaned.
-pub(crate) fn remove_ssh_tree(origin: &str, terminal: &str) -> Result<()> {
+pub(crate) fn remove_ssh_tree(origin: &str, namespace: &str, terminal: &str) -> Result<()> {
+    crate::rex::put::check_remote_parts(namespace, "file")?;
     crate::rex::put::check_remote_parts(terminal, "file")?;
     let (destination, port, _) = ssh_parts(origin)?;
-    let script = format!("rm -rf -- \"$HOME/.local/state/herdr-rex-bridge/files/{terminal}\"");
+    let script =
+        format!("rm -rf -- \"$HOME/.local/state/herdr-rex-bridge/files/{namespace}/{terminal}\"");
     let posix = format!("sh -c {}", shell_quote(&script));
     if ssh_file_command(&destination, port, &posix, &[])?.is_some() {
         return Ok(());
     }
 
     let script = format!(
-        "$path = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{terminal}'; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue"
+        "$path = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{namespace}\\{terminal}'; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue"
     );
     let windows = powershell_command(&script);
     if ssh_file_command(&destination, port, &windows, &[])?.is_some() {
