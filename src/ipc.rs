@@ -92,6 +92,15 @@ mod unix {
                     ));
                 }
                 // A stale filesystem socket survives a crash; nothing can accept on it.
+                // Never mistake a regular file at a configured path for one.
+                use std::os::unix::fs::FileTypeExt;
+                let kind = fs::symlink_metadata(path)?.file_type();
+                if !kind.is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("{} exists and is not a socket", path.display()),
+                    ));
+                }
                 fs::remove_file(path)?;
                 UnixListener::bind(path).and_then(|inner| listener(inner, path))
             }
@@ -101,6 +110,34 @@ mod unix {
 
     pub fn remove_endpoint(path: &Path) {
         let _ = fs::remove_file(path);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn scratch(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!("hc-rex-ipc-{name}-{}", std::process::id()))
+        }
+
+        #[test]
+        fn bind_refuses_a_regular_file_and_keeps_it() {
+            let path = scratch("regular");
+            fs::write(&path, b"keep").unwrap();
+            assert!(bind(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"keep");
+            let _ = fs::remove_file(path);
+        }
+
+        #[test]
+        fn bound_sockets_are_private() {
+            let path = scratch("private");
+            let listener = bind(&path).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            drop(listener);
+        }
     }
 }
 
