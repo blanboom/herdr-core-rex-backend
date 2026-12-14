@@ -48,8 +48,22 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         random_hex()
     ));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(error) = std::fs::rename(&tmp, path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
@@ -95,7 +109,7 @@ fn core_identity(saved_at: &std::path::Path) -> Result<CoreIdentity> {
     if let Some(parent) = saved_at.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(saved_at, serde_json::to_vec_pretty(&saved)?)?;
+    write_atomic(saved_at, &serde_json::to_vec_pretty(&saved)?)?;
     Ok(core)
 }
 
