@@ -2082,7 +2082,7 @@ impl Inner {
             Ok(control) => control,
             Err(e) => {
                 tracing::warn!("rex: cannot attach stream client for {block}: {e:#}");
-                let _ = tx.try_send(ended(self));
+                let _ = send_terminal_stream(tx, ended(self), stop);
                 return;
             }
         };
@@ -2090,7 +2090,7 @@ impl Inner {
             Ok(conn) => conn,
             Err(e) => {
                 tracing::warn!("rex: cannot stream {block}: {e:#}");
-                let _ = tx.try_send(ended(self));
+                let _ = send_terminal_stream(tx, ended(self), stop);
                 return;
             }
         };
@@ -2105,7 +2105,7 @@ impl Inner {
             let bytes = match conn.read() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
-                    let _ = tx.try_send(ended(self));
+                    let _ = send_terminal_stream(tx, ended(self), stop);
                     break;
                 }
                 Err(e) => {
@@ -2118,7 +2118,7 @@ impl Inner {
                         continue;
                     }
                     tracing::debug!("rex: stream {block} ended: {e:#}");
-                    let _ = tx.try_send(ended(self));
+                    let _ = send_terminal_stream(tx, ended(self), stop);
                     break;
                 }
             };
@@ -2126,7 +2126,7 @@ impl Inner {
                 Ok(pieces) => pieces,
                 Err(e) => {
                     tracing::warn!("rex: bad stream from {block}: {e:#}");
-                    let _ = tx.try_send(Stream::Lost);
+                    let _ = send_terminal_stream(tx, Stream::Lost, stop);
                     break;
                 }
             };
@@ -2135,16 +2135,20 @@ impl Inner {
                     Piece::Snapshot(bytes) => Stream::Snapshot(bytes),
                     Piece::Data(bytes) => Stream::Data(bytes),
                     Piece::ChildExited(why) => {
-                        let _ = tx.try_send(Stream::Closed(
-                            json!({ "reason": "exited", "exit_code": why["exit_code"] }),
-                        ));
+                        let _ = send_terminal_stream(
+                            tx,
+                            Stream::Closed(
+                                json!({ "reason": "exited", "exit_code": why["exit_code"] }),
+                            ),
+                            stop,
+                        );
                         conn.close();
                         return;
                     }
                     // The display follows the size Herdr asks for; colors are Herdr's.
                     Piece::Resize { .. } | Piece::Theme(_) => continue,
                 };
-                if tx.try_send(item).is_err() {
+                if !send_terminal_stream(tx, item, stop) {
                     break;
                 }
             }
@@ -2157,6 +2161,30 @@ impl Inner {
             .channels
             .get(&channel)
             .map(|c| (c.session.clone(), c.block.clone(), c.observe))
+    }
+}
+
+/// Sends one terminal-stream item without dropping bytes when a slow hc viewer
+/// has used its credit. The Rex socket's own TCP backpressure is what pauses
+/// the producer; detach or client close still unblocks us through `stop`.
+fn send_terminal_stream(
+    tx: &async_channel::Sender<Stream>,
+    item: Stream,
+    stop: &AtomicBool,
+) -> bool {
+    let mut item = item;
+    loop {
+        if stop.load(Ordering::Relaxed) || tx.is_closed() {
+            return false;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(async_channel::TrySendError::Full(returned)) => {
+                item = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(async_channel::TrySendError::Closed(_)) => return false,
+        }
     }
 }
 
