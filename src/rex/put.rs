@@ -94,8 +94,26 @@ fn random_hex() -> Result<String> {
 /// A collision-proof remote name. Remote shells cannot cheaply probe-and-create
 /// atomically in one redirection; the random part makes a collision a safe error.
 pub fn remote_name(name: &str) -> Result<String> {
+    const MAX_REMOTE_FILENAME: usize = 255;
+    const RANDOM_LEN: usize = 17; // '-' plus sixteen hex digits
+
     let name = clean_name(name);
-    let (stem, ext) = parts(&name);
+    let (mut stem, mut ext) = parts(&name);
+    // Extremely long extensions are not useful enough to sacrifice the whole
+    // stem to. Ordinary extensions (.png included) always survive unchanged.
+    if ext.len() > 64 {
+        ext.truncate(64);
+    }
+    let budget = MAX_REMOTE_FILENAME
+        .saturating_sub(RANDOM_LEN)
+        .saturating_sub(ext.len())
+        .max(1);
+    if stem.len() > budget {
+        stem.truncate(budget);
+    }
+    if stem.is_empty() {
+        stem = "file".into();
+    }
     Ok(format!("{stem}-{}{ext}", random_hex()?))
 }
 
@@ -103,7 +121,7 @@ pub fn check_remote_parts(terminal: &str, filename: &str) -> Result<()> {
     ensure_terminal(terminal)?;
     ensure!(
         !filename.is_empty()
-            && filename.len() <= 128
+            && filename.len() <= 255
             && filename
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
@@ -145,5 +163,14 @@ mod tests {
         assert!(a.starts_with("image-"));
         assert!(a.ends_with(".png"));
         check_remote_parts("t1", &a).unwrap();
+    }
+
+    #[test]
+    fn long_remote_names_are_shortened_not_rejected() {
+        let long = format!("{}.png", "a".repeat(300));
+        let name = remote_name(&long).unwrap();
+        assert!(name.len() <= 255, "{}", name.len());
+        assert!(name.ends_with(".png"));
+        check_remote_parts("t1", &name).unwrap();
     }
 }
