@@ -220,6 +220,9 @@ struct Saved {
     core: Option<CoreIdentity>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
+    /// Stable terminal.run metadata Rex does not own: name, argv, cwd and user labels.
+    #[serde(default)]
+    terminal_meta: BTreeMap<String, Value>,
     #[serde(default)]
     extras: BTreeMap<String, SpaceExtra>,
     #[serde(default)]
@@ -243,6 +246,7 @@ struct State {
     doc: Value,
     version: u64,
     aliases: Aliases,
+    terminal_meta: BTreeMap<String, Value>,
     core: Option<CoreIdentity>,
     extras: BTreeMap<String, SpaceExtra>,
     mod_panes: Decorations,
@@ -428,6 +432,7 @@ impl Inner {
             .unwrap_or(0);
         let mut state = State {
             core: saved.core,
+            terminal_meta: saved.terminal_meta,
             extras: saved.extras,
             mod_panes: saved.mod_panes,
             hub,
@@ -740,8 +745,16 @@ impl Inner {
                 continue;
             }
             let address = Self::address(s, block);
-            // Rex's display label is not herdr-core's unique optional `name`.
-            let record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
+            // Rex's display label is not herdr-core's unique optional `name`;
+            // the bridge's saved metadata is.
+            let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
+            if let Some(meta) = s.terminal_meta.get(&address).cloned() {
+                for key in ["name", "labels", "argv", "cwd", "created_ms"] {
+                    if let Some(value) = meta.get(key) {
+                        record[key] = value.clone();
+                    }
+                }
+            }
             s.terminals.insert(block.to_owned(), record.clone());
             Self::emit_terminal(s, "created", &address, record);
         }
@@ -1473,6 +1486,7 @@ impl Inner {
             address,
             json!({ "labels": record["labels"], "record": record }),
         );
+        self.save(&s);
         Ok(Self::shown(&s, record))
     }
 
@@ -1531,6 +1545,7 @@ impl Inner {
             .map(|session| (session.clone(), key.clone()));
         s.terminals.remove(&key);
         Self::emit_terminal(&mut s, "removed", &removed, json!({}));
+        self.save(&s);
         drop(s);
         if let Some((session, block)) = backing {
             let _ = self.call(
@@ -1945,6 +1960,30 @@ impl Inner {
     }
 
     fn save(&self, s: &State) {
+        let terminal_meta = s
+            .terminals
+            .values()
+            .filter_map(|record| {
+                let address = record["address"].as_str()?.to_owned();
+                let labels = record["labels"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, _)| !matches!(key.as_str(), "herdr.space" | "herdr.tab"))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Map<String, Value>>();
+                Some((
+                    address,
+                    json!({
+                        "name": record["name"],
+                        "labels": labels,
+                        "argv": record["argv"],
+                        "cwd": record["cwd"],
+                        "created_ms": record["created_ms"],
+                    }),
+                ))
+            })
+            .collect();
         let saved = Saved {
             core: s.core.clone(),
             aliases: s
@@ -1953,6 +1992,7 @@ impl Inner {
                 .iter()
                 .map(|(h, r)| (h.clone(), r.clone()))
                 .collect(),
+            terminal_meta,
             extras: s.extras.clone(),
             mod_panes: s.mod_panes.clone(),
         };
@@ -1983,6 +2023,7 @@ impl Inner {
         for rex in stale {
             if let Some(herdr) = s.aliases.to_herdr.remove(&rex) {
                 s.aliases.to_rex.remove(&herdr);
+                s.terminal_meta.remove(&herdr);
             }
         }
         s.extras.retain(|session, _| live.contains(session));
