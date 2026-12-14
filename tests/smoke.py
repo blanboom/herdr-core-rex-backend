@@ -199,6 +199,25 @@ class SmokeTest(unittest.TestCase):
                     events.wait()
                     events.stdout.close()
                     events.stderr.close()
+                filtered = subprocess.Popen(
+                    [str(HC), "events", "--label", "transition.watch=yes"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    ready, _, _ = select.select([filtered.stdout], [], [], 3)
+                    self.assertTrue(ready, "label-filtered events produced no snapshot")
+                    snapshot = json.loads(filtered.stdout.readline())
+                    self.assertEqual(snapshot["terminals"], [])
+                    hc_json("label", "interactive", "transition.watch=yes")
+                    ready, _, _ = select.select([filtered.stdout], [], [], 3)
+                    self.assertTrue(ready, "label-filtered events produced no transition")
+                    event = json.loads(filtered.stdout.readline())
+                    self.assertEqual(event["params"]["type"], "labels")
+                    self.assertEqual(event["params"]["data"]["record"]["name"], "interactive")
+                finally:
+                    filtered.kill()
+                    filtered.wait()
+                    filtered.stdout.close()
+                    filtered.stderr.close()
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)

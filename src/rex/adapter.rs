@@ -367,6 +367,16 @@ impl EventFilter {
                 .all(|(key, value)| record["labels"][key].as_str() == Some(value))
     }
 
+    fn matches_now(&self, params: &Value) -> bool {
+        self.wants_terminals()
+            && params["_record"].is_object()
+            && self.matches_record(&params["_record"])
+    }
+
+    fn matches_before(&self, params: &Value) -> bool {
+        self.wants_terminals() && params["_was"].is_object() && self.matches_record(&params["_was"])
+    }
+
     fn matches_event(&self, params: &Value) -> bool {
         if params["type"].as_str() == Some("doc") {
             let name = params["data"]["name"]
@@ -375,20 +385,7 @@ impl EventFilter {
                 .unwrap_or_default();
             return self.wants_doc(name);
         }
-        if !self.wants_terminals() {
-            return false;
-        }
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| params["terminal"].as_str() != Some(terminal.as_str()))
-        {
-            return false;
-        }
-        if self.children_of.is_none() && self.labels.is_empty() {
-            return true;
-        }
-        self.matches_record(&params["_record"]) || self.matches_record(&params["_was"])
+        self.matches_now(params) || self.matches_before(params)
     }
 }
 
@@ -926,11 +923,26 @@ impl Inner {
             params.remove("_record");
             params.remove("_was");
         }
-        let mut bytes = clean.to_string().into_bytes();
-        bytes.push(b'\n');
         hub.subscribers.retain(|sub| {
-            !sub.filter.matches_event(&line["params"])
-                || sub.tx.try_send(Stream::Data(bytes.clone())).is_ok()
+            let params = &line["params"];
+            let mut event = clean.clone();
+            if params["type"].as_str() == Some("doc") {
+                if !sub.filter.matches_event(params) {
+                    return true;
+                }
+            } else {
+                let now = sub.filter.matches_now(params);
+                let before = sub.filter.matches_before(params);
+                if !now && !before {
+                    return true;
+                }
+                if now && !before && params["_was"].is_object() {
+                    event["params"]["data"]["record"] = params["_record"].clone();
+                }
+            }
+            let mut bytes = event.to_string().into_bytes();
+            bytes.push(b'\n');
+            sub.tx.try_send(Stream::Data(bytes)).is_ok()
         });
     }
 
@@ -1166,6 +1178,7 @@ impl Inner {
             next.insert("herdr.space".into(), space.into());
             next.insert("herdr.tab".into(), tab.into());
             if next != labels {
+                let was = t.clone();
                 t["labels"] = Value::Object(next);
                 let record = t.clone();
                 let labels = record["labels"].clone();
@@ -1173,7 +1186,7 @@ impl Inner {
                     s,
                     "labels",
                     &address,
-                    json!({ "labels": labels, "record": record }),
+                    json!({ "labels": labels, "_was": was }),
                 );
             }
         }
@@ -1919,14 +1932,14 @@ impl Inner {
             let Some(record) = s.terminals.get(&key).cloned() else {
                 return Err(rpc("not_found", format!("no terminal {address}")));
             };
-            let public = Self::shown(&s, record);
+            let public = Self::shown(&s, record.clone());
             let pending = s.pending.remove(&key).is_some();
             if pending {
                 s.cancelling
                     .retain(|_, since| since.elapsed() < Duration::from_secs(30));
                 s.cancelling.insert(key.clone(), Instant::now());
                 s.terminals.remove(&key);
-                Self::emit_terminal(&mut s, "removed", &key, json!({}));
+                Self::emit_terminal(&mut s, "removed", &key, json!({ "_was": record }));
                 self.save(&s);
                 (public, true, None)
             } else if public["state"] != "live" {
@@ -2003,7 +2016,7 @@ impl Inner {
             &mut s,
             "labels",
             address,
-            json!({ "labels": record["labels"], "record": record, "_was": was }),
+            json!({ "labels": record["labels"], "_was": was }),
         );
         self.save(&s);
         Ok(Self::shown(&s, record))
@@ -3466,13 +3479,19 @@ mod tests {
             labels: BTreeMap::from([("test.event".into(), "mine".into())]),
             ..EventFilter::default()
         };
-        let event = json!({
+        let mut event = json!({
             "type": "labels",
             "terminal": "t1",
             "_record": { "address": "t1", "labels": {} },
             "_was": { "address": "t1", "labels": { "test.event": "mine" } },
         });
         assert!(filter.matches_event(&event));
+        assert!(!filter.matches_now(&event));
+        assert!(filter.matches_before(&event));
+        event["_record"]["labels"]["test.event"] = "mine".into();
+        event["_was"]["labels"] = json!({});
+        assert!(filter.matches_now(&event));
+        assert!(!filter.matches_before(&event));
     }
 
     #[test]
