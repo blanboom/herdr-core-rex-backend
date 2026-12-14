@@ -486,15 +486,17 @@ fn unsupported(what: &str) -> anyhow::Error {
     )
 }
 
-fn ensure_terminal(terminal: &str) -> Result<&str> {
-    if terminal.is_empty() {
-        Err(error_json(
-            "usage",
-            "choose a terminal (for example t1 or its name)",
-        ))
-    } else {
-        Ok(terminal)
+fn ensure_terminal(terminal: &str) -> Result<String> {
+    if !terminal.is_empty() {
+        return Ok(terminal.to_owned());
     }
+    if let Some(caller) = terminal_caller() {
+        return Ok(caller);
+    }
+    Err(error_json(
+        "usage",
+        "choose a terminal (for example t1 or its name)",
+    ))
 }
 
 fn here() -> Option<String> {
@@ -657,7 +659,10 @@ fn run_command(cli: &Cli) -> Result<i32> {
             let result = rpc.call("terminal.rm", json!({ "terminal": terminal }))?;
             print_result(
                 &result,
-                format!("removed {}", result["removed"].as_str().unwrap_or(terminal)),
+                format!(
+                    "removed {}",
+                    result["removed"].as_str().unwrap_or(&terminal)
+                ),
                 json_out,
             );
         }
@@ -808,7 +813,7 @@ fn run_command(cli: &Cli) -> Result<i32> {
             observe,
             history,
         } => {
-            attach_command(ensure_terminal(terminal)?, *observe, *history)?;
+            attach_command(&ensure_terminal(terminal)?, *observe, *history)?;
         }
         Cmd::Exec { .. } => return Err(unsupported("machine.exec")),
         Cmd::File { .. } => return Err(unsupported("file operations")),
