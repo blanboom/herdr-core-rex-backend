@@ -173,8 +173,25 @@ class SmokeTest(unittest.TestCase):
                 finished_keys = hc("keys", "echo-ok", "enter", check=False)
                 self.assertNotEqual(finished_keys.returncode, 0)
                 self.assertIn("finished", (finished_keys.stdout + finished_keys.stderr).decode())
-                finished_rm = hc("rm", "echo-ok", check=False)
-                self.assertEqual(finished_rm.returncode, 0, finished_rm.stderr.decode())
+                rm_events = subprocess.Popen(
+                    [str(HC), "events", "--terminal", "echo-ok"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    ready, _, _ = select.select([rm_events.stdout], [], [], 3)
+                    self.assertTrue(ready, "rm events produced no snapshot")
+                    snapshot = json.loads(rm_events.stdout.readline())
+                    self.assertEqual(snapshot["terminals"][0]["name"], "echo-ok")
+                    finished_rm = hc("rm", "echo-ok", check=False)
+                    self.assertEqual(finished_rm.returncode, 0, finished_rm.stderr.decode())
+                    ready, _, _ = select.select([rm_events.stdout], [], [], 3)
+                    self.assertTrue(ready, "rm events produced no removal")
+                    event = json.loads(rm_events.stdout.readline())
+                    self.assertEqual(event["params"]["type"], "removed")
+                finally:
+                    rm_events.kill()
+                    rm_events.wait()
+                    rm_events.stdout.close()
+                    rm_events.stderr.close()
 
                 interactive_run = hc_json("run", "--bg", "--name", "interactive", "bash")
                 events = subprocess.Popen(

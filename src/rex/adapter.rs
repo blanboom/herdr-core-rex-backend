@@ -2065,7 +2065,7 @@ impl Inner {
         let address = p["terminal"].as_str().unwrap_or_default();
         let mut s = self.lock();
         let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
-        let Some(record) = s.terminals.get(&key) else {
+        let Some(record) = s.terminals.get(&key).cloned() else {
             return Err(rpc("not_found", format!("no terminal {address}")));
         };
         if record["state"] == "live" {
@@ -2077,7 +2077,7 @@ impl Inner {
             .get(&key)
             .map(|session| (session.clone(), key.clone()));
         s.terminals.remove(&key);
-        Self::emit_terminal(&mut s, "removed", &removed, json!({}));
+        Self::emit_terminal(&mut s, "removed", &removed, json!({ "_was": record }));
         self.save(&s);
         drop(s);
         if let Some((session, block)) = backing {
