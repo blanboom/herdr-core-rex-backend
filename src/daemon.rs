@@ -25,9 +25,12 @@ pub fn rex_candidates() -> Vec<PathBuf> {
 }
 
 fn probe_endpoint(endpoint: &Endpoint) -> std::io::Result<()> {
-    if let Some(path) = endpoint.origin.strip_prefix("unix://") {
+    if endpoint.origin.strip_prefix("unix://").is_some() {
         #[cfg(unix)]
-        return ipc::connect(std::path::Path::new(path)).map(drop);
+        return ipc::connect(std::path::Path::new(
+            endpoint.origin.strip_prefix("unix://").expect("checked"),
+        ))
+        .map(drop);
         #[cfg(not(unix))]
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
