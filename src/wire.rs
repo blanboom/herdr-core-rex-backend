@@ -15,6 +15,31 @@ use std::{
     time::Duration,
 };
 pub const MAX_PAYLOAD: usize = 16 << 20;
+const MAX_GRID_CELLS: u32 = 65536;
+
+/// Rex's grid bound, reached without failing very large physical windows:
+/// scale the requested terminal down instead of cutting off its viewer.
+fn clamp_size(cols: u64, rows: u64) -> Option<(u16, u16)> {
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let mut cols = cols.min(u64::from(u16::MAX)) as u16;
+    let mut rows = rows.min(u64::from(u16::MAX)) as u16;
+    let cells = u32::from(cols) * u32::from(rows);
+    if cells > MAX_GRID_CELLS {
+        let scale = (f64::from(MAX_GRID_CELLS) / f64::from(cells)).sqrt();
+        cols = ((f64::from(cols) * scale).floor() as u16).max(1);
+        rows = ((f64::from(rows) * scale).floor() as u16).max(1);
+        while u32::from(cols) * u32::from(rows) > MAX_GRID_CELLS {
+            if cols >= rows && cols > 1 {
+                cols -= 1;
+            } else {
+                rows -= 1;
+            }
+        }
+    }
+    Some((cols, rows))
+}
 const DATA: u8 = 0;
 const CREDIT: u8 = 1;
 const CLOSE: u8 = 2;
@@ -157,20 +182,16 @@ impl Connection {
                         })))),
                     );
                 }
-                let cols = p["cols"].as_u64().unwrap_or(80);
-                let rows = p["rows"].as_u64().unwrap_or(24);
-                if cols == 0
-                    || rows == 0
-                    || cols > u16::MAX as u64
-                    || rows > u16::MAX as u64
-                    || cols * rows > 65536
-                {
+                let Some((cols, rows)) = clamp_size(
+                    p["cols"].as_u64().unwrap_or(80),
+                    p["rows"].as_u64().unwrap_or(24),
+                ) else {
                     return self.reply(id, Err(anyhow::anyhow!("invalid terminal size")));
-                }
+                };
                 match self.core.link.attach(
                     p["terminal"].as_str().unwrap_or_default(),
-                    cols as u16,
-                    rows as u16,
+                    cols,
+                    rows,
                     p["display"].clone(),
                     p["observe"] == true,
                 ) {
@@ -288,10 +309,9 @@ impl Connection {
                 ensure!(p.len() == 4, "bad RESIZE");
                 let cols = u16::from_le_bytes(p[..2].try_into().unwrap());
                 let rows = u16::from_le_bytes(p[2..].try_into().unwrap());
-                ensure!(
-                    cols > 0 && rows > 0 && u32::from(cols) * u32::from(rows) <= 65536,
-                    "bad size"
-                );
+                let Some((cols, rows)) = clamp_size(u64::from(cols), u64::from(rows)) else {
+                    anyhow::bail!("bad size");
+                };
                 self.core.link.resize(ch, cols, rows);
             }
             FOCUS => {
@@ -461,6 +481,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_windows_are_scaled_into_rex_grid_bounds() {
+        let (cols, rows) = clamp_size(512, 256).unwrap();
+        assert!(u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS);
+        assert!(cols > 256 && rows > 100, "{cols}x{rows}");
+        assert_eq!(clamp_size(0, 24), None);
+        let (cols, rows) = clamp_size(u64::from(u16::MAX) * 2, u64::from(u16::MAX) * 2).unwrap();
+        assert!(u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS);
+    }
     #[test]
     fn rejects_oversize_and_truncated_frames_before_allocating() {
         let mut h = vec![0; 5];
