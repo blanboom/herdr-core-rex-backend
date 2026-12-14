@@ -1624,7 +1624,15 @@ impl Inner {
             .flatten()
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect();
-        let cwd = p["cwd"].as_str().unwrap_or_default();
+        let explicit_cwd = p["cwd"].as_str().unwrap_or_default();
+        let cwd = if explicit_cwd.is_empty() && self.lock().prefix.is_empty() {
+            std::env::current_dir()
+                .ok()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        } else {
+            explicit_cwd.to_owned()
+        };
         let mut options = json!({ "cwd": cwd });
         let mut effective_argv = argv.clone();
         if let Some(line) = p["line"].as_str().filter(|line| !line.is_empty()) {
@@ -1693,8 +1701,13 @@ impl Inner {
         let env_address = Self::qualified(&s, &address);
         let options = Self::terminal_env(options, &env_address);
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
-        let mut record =
-            Self::fresh_record(&address, &record_name, labels.clone(), &effective_argv, cwd);
+        let mut record = Self::fresh_record(
+            &address,
+            &record_name,
+            labels.clone(),
+            &effective_argv,
+            &cwd,
+        );
         record["keep"] = p["keep"].as_bool().unwrap_or(false).into();
         record["rm"] = p["rm"].as_bool().unwrap_or(false).into();
         record["notify"] = (!p["no_notify"].as_bool().unwrap_or(false)).into();
