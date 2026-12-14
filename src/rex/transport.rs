@@ -57,6 +57,9 @@ impl Endpoint {
         if self.origin.starts_with("unix://") || self.origin.starts_with("npipe://") {
             return true;
         }
+        if !self.origin.starts_with("ws://") && !self.origin.starts_with("wss://") {
+            return false;
+        }
         Url::parse(&self.origin)
             .ok()
             .and_then(|url| {
@@ -1380,6 +1383,7 @@ pub(crate) mod tests {
             ("wss://[::1]:456", true),
             ("wss://rex.example", false),
             ("ssh://example.com", false),
+            ("ssh://alice@localhost", false),
         ] {
             assert_eq!(
                 Endpoint::parse(origin).unwrap().is_local(),
