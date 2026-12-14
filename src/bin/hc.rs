@@ -515,9 +515,12 @@ fn from_here(cwd: &Option<String>) -> Option<String> {
 }
 
 fn terminal_caller() -> Option<String> {
+    let own_core = std::env::var_os("HC_TERMINAL_SOCKET").is_none_or(|socket| {
+        hc_paths::from_env().is_ok_and(|paths| paths.socket.as_os_str() == socket)
+    });
     std::env::var("HC_TERMINAL_ID")
         .ok()
-        .filter(|caller| !caller.is_empty())
+        .filter(|caller| own_core && !caller.is_empty())
 }
 
 fn run_command(cli: &Cli) -> Result<i32> {
