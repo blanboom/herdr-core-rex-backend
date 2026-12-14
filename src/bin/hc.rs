@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use herdr_rex_bridge::{daemon, hc_paths, ipc, rex::transport::Endpoint};
 use serde_json::{Map, Value, json};
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -925,6 +925,81 @@ fn write_frame(out: &mut impl Write, channel: u32, kind: u8, payload: &[u8]) -> 
     Ok(())
 }
 
+#[cfg(unix)]
+struct RawMode {
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl RawMode {
+    fn enter() -> io::Result<Option<Self>> {
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        unsafe {
+            let mut original = std::mem::zeroed::<libc::termios>();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut raw = original;
+            libc::cfmakeraw(&mut raw);
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(Self { original }))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct RawMode {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    original: u32,
+}
+
+#[cfg(windows)]
+impl RawMode {
+    fn enter() -> io::Result<Option<Self>> {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode,
+            GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut original = 0;
+            if handle.is_null() || GetConsoleMode(handle, &mut original) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let raw = original & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+            if SetConsoleMode(handle, raw) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(Self { handle, original }))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleMode(self.handle, self.original);
+        }
+    }
+}
+
 fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
     // Attach is framed: the shell first negotiates, then channel zero carries
     // JSON-RPC and the terminal channel carries raw bytes.
@@ -965,6 +1040,7 @@ fn attach_command(terminal: &str, observe: bool, history: usize) -> Result<()> {
         }
     }
     let channel = channel.unwrap();
+    let _raw = if observe { None } else { RawMode::enter()? };
     if !observe {
         let mut input = stream.try_clone()?;
         std::thread::spawn(move || {

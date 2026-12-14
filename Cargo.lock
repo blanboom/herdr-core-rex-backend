@@ -394,6 +394,7 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "ghostty-sys",
+ "libc",
  "rustls",
  "rustls-native-certs",
  "serde",
