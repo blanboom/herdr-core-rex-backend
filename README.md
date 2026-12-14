@@ -33,7 +33,7 @@ bridge disconnects, and Rex clients see the same objects that `hc` clients see.
 Requirements:
 
 - Rust stable
-- Zig 0.16, used to build the vendored libghostty-vt terminal parser
+- Zig 0.17, used to build the vendored libghostty-vt terminal parser
 - clang/libclang for bindgen
 - Rex 1.x (`rex` on `PATH` or at `~/.local/bin/rex` on Unix)
 - OpenSSH for `ssh:` machines (optional, but recommended)
