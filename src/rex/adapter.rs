@@ -1583,6 +1583,16 @@ impl Inner {
             .unwrap_or_default();
         let session = Some(s.aliases.rex(space).to_owned())
             .filter(|id| s.views.contains_key(id))
+            .or_else(|| {
+                // Children belong beside the terminal that launched them when
+                // no layout has claimed a space for them yet.
+                let parent = s.terminals.get(address)?["parent"].as_str()?;
+                if parent.contains('/') {
+                    return None;
+                }
+                let key = Self::terminal_key(&s, parent)?;
+                s.sessions.get(&key).cloned()
+            })
             .or_else(|| s.order.first().cloned());
         let spec = run.spec.clone();
         let env_address = Self::qualified(&s, address);
