@@ -299,33 +299,23 @@ fn write_kitty_upload(
     true
 }
 
-fn proportional_crop(total: u32, clip: u32, span: u32) -> u32 {
-    if clip == 0 || span == 0 {
-        return 0;
-    }
-    let clip = u64::from(clip.min(span));
-    let crop = u64::from(total).saturating_mul(clip) / u64::from(span);
-    crop.min(u64::from(total)) as u32
-}
-
 /// Crop the source pixels hidden in whole rows or columns above or left of
-/// the viewport. Explicitly sized Kitty placements scale their source evenly
-/// across their span; otherwise the crop follows the rendered pixel scale.
+/// the viewport. The first cell shows less of the image when the placement
+/// has a pixel offset; later cells are whole. Kitty scales the source evenly
+/// across the rendered pixels, whatever combination of sizing keys was used.
 fn hidden_source_pixels(
     source_len: u32,
     rendered_len: u32,
-    grid_span: u32,
     clip: u32,
-    explicit_span: u32,
     cell_len: u32,
+    cell_offset: u32,
 ) -> u32 {
     if clip == 0 || source_len == 0 {
         return 0;
     }
-    if explicit_span > 0 {
-        return proportional_crop(source_len, clip, grid_span.max(1));
-    }
-    let hidden = u64::from(clip).saturating_mul(u64::from(cell_len));
+    let first = u64::from(cell_len.saturating_sub(cell_offset));
+    let rest = u64::from(clip - 1).saturating_mul(u64::from(cell_len));
+    let hidden = first.saturating_add(rest);
     let scaled = if rendered_len > 0 {
         u64::from(source_len).saturating_mul(hidden) / u64::from(rendered_len)
     } else {
@@ -460,18 +450,16 @@ fn kitty_replay_vt(term: GhosttyTerminal) -> Vec<u8> {
                 let hidden_width = hidden_source_pixels(
                     info.source_width,
                     info.pixel_width,
-                    info.grid_cols,
                     clip_cols,
-                    columns,
                     cell_width,
+                    x_offset,
                 );
                 let hidden_height = hidden_source_pixels(
                     info.source_height,
                     info.pixel_height,
-                    info.grid_rows,
                     clip_rows,
-                    rows,
                     cell_height,
+                    y_offset,
                 );
                 let source_width = info.source_width.saturating_sub(hidden_width);
                 let source_height = info.source_height.saturating_sub(hidden_height);
