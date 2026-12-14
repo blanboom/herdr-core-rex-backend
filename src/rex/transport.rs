@@ -54,7 +54,19 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn is_local(&self) -> bool {
-        self.origin.starts_with("unix://") || self.origin.starts_with("npipe://")
+        if self.origin.starts_with("unix://") || self.origin.starts_with("npipe://") {
+            return true;
+        }
+        Url::parse(&self.origin)
+            .ok()
+            .and_then(|url| {
+                url.host().map(|host| match host {
+                    Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                    Host::Ipv4(ip) => ip.is_loopback(),
+                    Host::Ipv6(ip) => ip.is_loopback(),
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// `configured` (settings.json `rex_server`: a socket path or origin), else
@@ -1355,6 +1367,25 @@ pub(crate) mod tests {
             "https://exa\nmple.com",
         ] {
             assert!(Endpoint::parse(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_websockets_count_as_local() {
+        for (origin, local) in [
+            ("unix:///tmp/rex.sock", true),
+            ("npipe:////./pipe/rex-test", true),
+            ("ws://localhost:1234", true),
+            ("ws://127.0.0.1:42", true),
+            ("wss://[::1]:456", true),
+            ("wss://rex.example", false),
+            ("ssh://example.com", false),
+        ] {
+            assert_eq!(
+                Endpoint::parse(origin).unwrap().is_local(),
+                local,
+                "{origin}"
+            );
         }
     }
 
