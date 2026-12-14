@@ -127,7 +127,11 @@ Implemented Rex-backed behavior includes:
 - interactive framed attach and raw `connect` passthrough
 - terminal output/history rendering, send, keys, resize, interrupt, wait, kill,
   remove, labels, and keep/record state where Rex can represent it
-- OSC 7501 status propagation, with Rex process exit mapped to finished state
+- OSC passthrough, including OSC 7501 status propagation, with Rex process exit
+  mapped to finished state
+- Kitty graphics for direct pixel data, both live and when a visible screen is
+  reattached; file, temporary-file, and shared-memory image media are dropped
+  because they must never be resolved on the viewer's machine
 - plain and framed event streams, including an initial snapshot for app clients
 - local Unix sockets and Windows named pipes
 - SSH and WebSocket Rex machines
@@ -143,8 +147,15 @@ owns process persistence.
 
 This is not a reimplementation of every Rex UI feature. Rex objects and actions
 that have no herdr-core representation (for example floating layers, nonterminal
-blocks, Lua actions, or Kitty graphics passthrough) remain Rex-native. The bridge
-does not destroy them and Rex clients can continue to use them.
+blocks, Lua actions, or Rex-native image presentation details) remain Rex-native.
+The bridge does not destroy them and Rex clients can continue to use them.
+
+Image compatibility is intentionally conservative. Direct Kitty image data is
+rewritten with quiet responses so Rex remains the single program-facing terminal
+that answers graphics queries. Visible non-virtual placements are reconstructed
+on snapshot attach. Images outside the viewport, virtual Unicode-placeholder
+placements and animation timelines are not fully reconstructed yet; live image
+updates after attach still pass when they use direct pixel data.
 
 ## Platforms
 

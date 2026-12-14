@@ -1,8 +1,9 @@
 //! Convert Rex snapshots to VT bytes accepted by unmodified Herdr.
 use anyhow::{Result, ensure};
+use base64::Engine as _;
 use ghostty_sys::*;
 use std::{ffi::c_void, ptr};
-const SNAPSHOT_TAGS: std::ops::RangeInclusive<u16> = 1..=7;
+const SNAPSHOT_TAGS: std::ops::RangeInclusive<u16> = 1..=10;
 const SNAPSHOT_FINISH: u16 = 6;
 /// What a snapshot may take to import (Rex's own bound).
 const MAX_SNAPSHOT_BYTES: usize = 64 << 20;
@@ -200,6 +201,225 @@ fn without_screen_switches(bytes: &[u8]) -> Vec<u8> {
     }
     out
 }
+fn placement_data<T: Default>(
+    it: GhosttyKittyGraphicsPlacementIterator,
+    data: GhosttyKittyGraphicsPlacementData,
+) -> Option<T> {
+    let mut out = T::default();
+    ((unsafe { ghostty_kitty_graphics_placement_get(it, data, &mut out as *mut _ as *mut c_void) })
+        == GHOSTTY_SUCCESS)
+        .then_some(out)
+}
+
+fn image_data<T: Default>(
+    image: GhosttyKittyGraphicsImage,
+    data: GhosttyKittyGraphicsImageData,
+) -> Option<T> {
+    let mut out = T::default();
+    ((unsafe { ghostty_kitty_graphics_image_get(image, data, &mut out as *mut _ as *mut c_void) })
+        == GHOSTTY_SUCCESS)
+        .then_some(out)
+}
+
+fn private_mode(term: GhosttyTerminal, mode: u16) -> bool {
+    let mut value = GhosttyTerminalModeConfig {
+        mode: mode | 0x8000,
+        value: false,
+    };
+    (unsafe {
+        ghostty_terminal_get(
+            term,
+            GHOSTTY_TERMINAL_DATA_MODE,
+            &mut value as *mut _ as *mut c_void,
+        )
+    }) == GHOSTTY_SUCCESS
+        && value.value
+}
+
+fn write_kitty_upload(
+    out: &mut Vec<u8>,
+    id: u32,
+    format: GhosttyKittyImageFormat,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> bool {
+    let (f, bytes_per_pixel) = match format {
+        GHOSTTY_KITTY_IMAGE_FORMAT_RGB => (24, 3),
+        GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => (32, 4),
+        _ => return false,
+    };
+    let expected_len = usize::try_from(width)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(w, h)| w.checked_mul(h))
+        .and_then(|cells| cells.checked_mul(bytes_per_pixel));
+    if width == 0 || height == 0 || pixels.is_empty() || expected_len != Some(pixels.len()) {
+        return false;
+    }
+    const RAW_CHUNK: usize = 3072; // Exactly 4096 base64 bytes per Kitty chunk.
+    let chunks: Vec<&[u8]> = pixels.chunks(RAW_CHUNK).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let more = i + 1 < chunks.len();
+        let header = if i == 0 {
+            format!(
+                "a=t,f={f},i={id},s={width},v={height},q=2{}",
+                if more { ",m=1" } else { "" }
+            )
+        } else {
+            format!("m={},q=2", u8::from(more))
+        };
+        out.extend(b"\x1b_G");
+        out.extend(header.as_bytes());
+        out.push(b';');
+        out.extend(
+            base64::engine::general_purpose::STANDARD
+                .encode(chunk)
+                .as_bytes(),
+        );
+        out.extend(b"\x1b\\");
+    }
+    true
+}
+
+/// Re-upload direct images from a decoded snapshot and place their visible,
+/// non-virtual rectangles. This is a repaint, not a program query: q=2 keeps
+/// the viewer silent because Rex owns the answer to the original program.
+fn kitty_replay_vt(term: GhosttyTerminal) -> Vec<u8> {
+    let mut body = Vec::new();
+    unsafe {
+        let mut graphics: GhosttyKittyGraphics = ptr::null_mut();
+        if ghostty_terminal_get(
+            term,
+            GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+            &mut graphics as *mut _ as *mut c_void,
+        ) != GHOSTTY_SUCCESS
+            || graphics.is_null()
+        {
+            return body;
+        }
+        let mut it: GhosttyKittyGraphicsPlacementIterator = ptr::null_mut();
+        if ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut it) != GHOSTTY_SUCCESS {
+            return body;
+        }
+        if ghostty_kitty_graphics_get(
+            graphics,
+            GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+            &mut it as *mut _ as *mut c_void,
+        ) == GHOSTTY_SUCCESS
+        {
+            let mut uploaded = std::collections::BTreeSet::new();
+            while ghostty_kitty_graphics_placement_next(it) {
+                if placement_data::<bool>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let Some(id) =
+                    placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID)
+                else {
+                    continue;
+                };
+                let image = ghostty_kitty_graphics_image(graphics, id);
+                if image.is_null() {
+                    continue;
+                }
+                let mut info = GhosttyKittyGraphicsPlacementRenderInfo {
+                    size: std::mem::size_of::<GhosttyKittyGraphicsPlacementRenderInfo>(),
+                    ..Default::default()
+                };
+                if ghostty_kitty_graphics_placement_render_info(it, image, term, &mut info)
+                    != GHOSTTY_SUCCESS
+                    || !info.viewport_visible
+                    || info.viewport_col < 0
+                    || info.viewport_row < 0
+                    || info.grid_cols == 0
+                    || info.grid_rows == 0
+                    || info.source_width == 0
+                    || info.source_height == 0
+                {
+                    continue;
+                }
+                if !uploaded.contains(&id) {
+                    let (Some(format), Some(width), Some(height), Some(pixels)) = (
+                        image_data::<GhosttyKittyImageFormat>(
+                            image,
+                            GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+                        ),
+                        image_data::<u32>(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH),
+                        image_data::<u32>(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT),
+                        image_data::<GhosttyString>(
+                            image,
+                            GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                        ),
+                    ) else {
+                        continue;
+                    };
+                    if pixels.ptr.is_null()
+                        || !write_kitty_upload(
+                            &mut body,
+                            id,
+                            format,
+                            width,
+                            height,
+                            std::slice::from_raw_parts(pixels.ptr, pixels.len),
+                        )
+                    {
+                        continue;
+                    }
+                    uploaded.insert(id);
+                }
+                if !uploaded.contains(&id) {
+                    continue;
+                }
+                let placement =
+                    placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID)
+                        .unwrap_or(0);
+                let x_offset =
+                    placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET)
+                        .unwrap_or(0);
+                let y_offset =
+                    placement_data::<u32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET)
+                        .unwrap_or(0);
+                let z =
+                    placement_data::<i32>(it, GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z).unwrap_or(0);
+                body.extend(
+                    format!("\x1b[{};{}H", info.viewport_row + 1, info.viewport_col + 1).as_bytes(),
+                );
+                let placement_id = if placement == 0 {
+                    String::new()
+                } else {
+                    format!(",p={placement}")
+                };
+                body.extend(
+                    format!(
+                        "\x1b_Ga=p,i={id}{placement_id},c={},r={},x={},y={},w={},h={},X={x_offset},Y={y_offset},z={z},C=1,q=2\x1b\\",
+                        info.grid_cols,
+                        info.grid_rows,
+                        info.source_x,
+                        info.source_y,
+                        info.source_width,
+                        info.source_height,
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        ghostty_kitty_graphics_placement_iterator_free(it);
+    }
+    if body.is_empty() {
+        return body;
+    }
+    let origin = private_mode(term, 6);
+    let mut out = b"\x1b7\x1b[?6l".to_vec();
+    out.extend(body);
+    if origin {
+        out.extend(b"\x1b[?6h");
+    }
+    out.extend(b"\x1b8");
+    out
+}
+
 pub fn snapshot_vt(bytes: &[u8]) -> Result<Vec<u8>> {
     let records = known_snapshot_records(bytes)?;
     let mut decoder = ptr::null_mut();
@@ -272,6 +492,7 @@ pub fn snapshot_vt(bytes: &[u8]) -> Result<Vec<u8>> {
             GHOSTTY_FORMATTER_FORMAT_VT,
             true,
         )?));
+        out.extend(kitty_replay_vt(primary.0));
         out.extend(b"\x1b[?1049h");
     }
     out.extend(without_screen_switches(&format(
@@ -298,6 +519,7 @@ pub fn snapshot_vt(bytes: &[u8]) -> Result<Vec<u8>> {
         );
         out.extend(b"\x1b\\");
     }
+    out.extend(kitty_replay_vt(raw));
     out.extend(allocated(|p, n| unsafe {
         ghostty_terminal_continuation_alloc(raw, ptr::null(), p, n)
     })?);
@@ -306,17 +528,131 @@ pub fn snapshot_vt(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Rex already answered device queries. Never ask Herdr to answer again.
-/// Kitty APCs are omitted: stock Herdr cannot import their snapshot records,
-/// and forwarding file/shared-memory media could access the viewer's machine.
+/// Kitty graphics pass only as direct pixel data, with viewer replies quieted:
+/// Rex owns the program-facing answer, and file/shared-memory media must never
+/// be resolved on the viewer's machine.
 #[derive(Default)]
 pub struct OutputFilter {
     held: Vec<u8>,
     discarding: bool,
+    kitty: Option<KittyFilter>,
 }
+
+enum KittyFilter {
+    Header { bytes: Vec<u8>, esc: bool },
+    Payload { discard: bool, esc: bool },
+}
+
+impl KittyFilter {
+    fn feed(&mut self, b: u8, out: &mut Vec<u8>) -> bool {
+        match self {
+            Self::Header { bytes, esc } => {
+                if *esc {
+                    *esc = false;
+                    if b == b'\\' {
+                        write_kitty_header(bytes, false, out);
+                        return true;
+                    }
+                    if b == 0x18 || b == 0x1a {
+                        return true;
+                    }
+                    bytes.push(0x1b);
+                }
+                if b == 0x1b {
+                    *esc = true;
+                } else if b == 0x18 || b == 0x1a {
+                    return true;
+                } else if b == b';' {
+                    let discard = !write_kitty_header(bytes, true, out);
+                    *self = Self::Payload {
+                        discard,
+                        esc: false,
+                    };
+                } else {
+                    bytes.push(b);
+                    if bytes.len() > 1024 {
+                        *self = Self::Payload {
+                            discard: true,
+                            esc: false,
+                        };
+                    }
+                }
+                false
+            }
+            Self::Payload { discard, esc } => {
+                if *esc {
+                    *esc = false;
+                    if b == b'\\' {
+                        if !*discard {
+                            out.extend(b"\x1b\\");
+                        }
+                        return true;
+                    }
+                    if !*discard {
+                        out.push(0x1b);
+                    }
+                    if b == 0x18 || b == 0x1a {
+                        return true;
+                    }
+                }
+                if b == 0x1b {
+                    *esc = true;
+                } else if b == 0x18 || b == 0x1a {
+                    return true;
+                } else if !*discard {
+                    out.push(b);
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Quiet the viewer's answer and allow only direct pixel data. Returns whether
+/// the rewritten header was emitted.
+fn write_kitty_header(header: &[u8], payload: bool, out: &mut Vec<u8>) -> bool {
+    let mut rewritten = Vec::with_capacity(header.len() + 5);
+    let mut quiet = false;
+    for (i, part) in header.split(|b| *b == b',').enumerate() {
+        if part.len() >= 2 && part[0] == b't' && part[1] == b'=' && &part[2..] != b"d" {
+            return false;
+        }
+        if i > 0 {
+            rewritten.push(b',');
+        }
+        if part.len() >= 2 && part[0] == b'q' && part[1] == b'=' {
+            rewritten.extend(b"q=2");
+            quiet = true;
+        } else {
+            rewritten.extend_from_slice(part);
+        }
+    }
+    if !quiet {
+        if !header.is_empty() {
+            rewritten.push(b',');
+        }
+        rewritten.extend(b"q=2");
+    }
+    out.extend(b"\x1b_G");
+    out.extend(rewritten);
+    if payload {
+        out.push(b';');
+    } else {
+        out.extend(b"\x1b\\");
+    }
+    true
+}
+
 impl OutputFilter {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(bytes.len());
         for &b in bytes {
+            if let Some(kitty) = &mut self.kitty {
+                if kitty.feed(b, &mut out) {
+                    self.kitty = None;
+                }
+                continue;
+            }
             if self.held.is_empty() {
                 if b == 0x1b {
                     self.held.push(b);
@@ -330,6 +666,14 @@ impl OutputFilter {
                 self.held.push(b);
             } else {
                 self.discarding = true;
+            }
+            if self.held == b"\x1b_G" {
+                self.held.clear();
+                self.kitty = Some(KittyFilter::Header {
+                    bytes: Vec::new(),
+                    esc: false,
+                });
+                continue;
             }
             let kind = self.held.get(1).copied();
             let done = match kind {
@@ -412,7 +756,7 @@ fn query(s: &[u8]) -> bool {
                     | b"52"
             );
     }
-    s.starts_with(b"\x1bP$q") || s.starts_with(b"\x1bP+q") || s.starts_with(b"\x1b_G")
+    s.starts_with(b"\x1bP$q") || s.starts_with(b"\x1bP+q")
 }
 
 #[cfg(test)]
@@ -460,6 +804,39 @@ mod tests {
         }
         (x, y)
     }
+    fn kitty_placement_count(t: &Terminal) -> usize {
+        unsafe {
+            let mut graphics: GhosttyKittyGraphics = ptr::null_mut();
+            if ghostty_terminal_get(
+                t.0,
+                GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+                &mut graphics as *mut _ as *mut c_void,
+            ) != GHOSTTY_SUCCESS
+            {
+                return 0;
+            }
+            let mut it: GhosttyKittyGraphicsPlacementIterator = ptr::null_mut();
+            if ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut it)
+                != GHOSTTY_SUCCESS
+            {
+                return 0;
+            }
+            let mut count = 0;
+            if ghostty_kitty_graphics_get(
+                graphics,
+                GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+                &mut it as *mut _ as *mut c_void,
+            ) == GHOSTTY_SUCCESS
+            {
+                while ghostty_kitty_graphics_placement_next(it) {
+                    count += 1;
+                }
+            }
+            ghostty_kitty_graphics_placement_iterator_free(it);
+            count
+        }
+    }
+
     #[test]
     fn snapshot_replays_screen_history_cursor_and_continuation() {
         let src = new();
@@ -533,6 +910,109 @@ mod tests {
             assert_eq!(out, want, "chunk {n}");
         }
     }
+    #[test]
+    fn snapshot_replays_a_visible_direct_kitty_image() {
+        let src = new();
+        write(
+            &src,
+            b"pre\x1b_Ga=T,f=32,i=7,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\post",
+        );
+        let vt = snapshot_vt(&snapshot(&src)).unwrap();
+        let text = String::from_utf8_lossy(&vt);
+        assert!(text.contains("\x1b_Ga=t,f=32,i=7,s=1,v=1,q=2;/wAA/w==\x1b\\"));
+        assert!(text.contains("\x1b[1;4H"));
+        assert!(text.contains("\x1b_Ga=p,i=7"));
+        assert!(text.contains("x=0,y=0,w=1,h=1"));
+        assert!(text.contains("C=1,q=2\x1b\\"));
+        let dst = new();
+        write(&dst, &vt);
+        assert_eq!(kitty_placement_count(&dst), 1);
+    }
+
+    #[test]
+    fn snapshot_replays_primary_images_behind_the_alternate_screen() {
+        let src = new();
+        write(
+            &src,
+            b"\x1b_Ga=T,f=32,i=6,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\primary\x1b[?1049halt",
+        );
+        let vt = snapshot_vt(&snapshot(&src)).unwrap();
+        let dst = new();
+        write(&dst, &vt);
+        assert_eq!(kitty_placement_count(&dst), 0);
+        write(&dst, b"\x1b[?1049l");
+        assert_eq!(kitty_placement_count(&dst), 1);
+    }
+
+    #[test]
+    fn snapshot_replays_chunked_kitty_uploads() {
+        let src = new();
+        let pixels: Vec<u8> = (0..800).flat_map(|i| [i as u8, 0, 255, 255]).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pixels);
+        let (first, rest) = encoded.split_at(4096);
+        let mut input = format!(
+            "\x1b_Ga=t,f=32,i=8,s=800,v=1,q=2,m=1;{first}\x1b\\\x1b_Gm=0,q=2;{rest}\x1b\\\x1b_Ga=p,i=8,c=1,r=1,q=2\x1b\\"
+        )
+        .into_bytes();
+        input.extend(b"chunked-image-ready");
+        write(&src, &input);
+        let vt = snapshot_vt(&snapshot(&src)).unwrap();
+        let text = String::from_utf8_lossy(&vt);
+        assert!(text.contains("m=1;"), "{text}");
+        assert!(text.contains("m=0,q=2"), "{text}");
+        let dst = new();
+        write(&dst, &vt);
+        assert_eq!(kitty_placement_count(&dst), 1);
+    }
+
+    #[test]
+    fn direct_kitty_graphics_pass_quietly_at_every_chunk_boundary() {
+        let input = b"pre\x1b_Ga=T,f=32,i=7,s=1,v=1,q=1;/wAA/w==\x1b\\post";
+        let want = b"pre\x1b_Ga=T,f=32,i=7,s=1,v=1,q=2;/wAA/w==\x1b\\post";
+        for n in 1..input.len() {
+            let mut f = OutputFilter::default();
+            let out: Vec<u8> = input.chunks(n).flat_map(|c| f.feed(c)).collect();
+            assert_eq!(out, want, "chunk {n}");
+        }
+    }
+
+    #[test]
+    fn kitty_graphics_stream_large_direct_payloads() {
+        let payload = vec![b'A'; 100_000];
+        let mut input = b"\x1b_Ga=T,f=32,i=7,s=1,v=1;".to_vec();
+        input.extend(&payload);
+        input.extend(b"\x1b\\after");
+        let mut want = b"\x1b_Ga=T,f=32,i=7,s=1,v=1,q=2;".to_vec();
+        want.extend(&payload);
+        want.extend(b"\x1b\\after");
+        let mut f = OutputFilter::default();
+        assert_eq!(f.feed(&input), want);
+    }
+
+    #[test]
+    fn ordinary_osc_sequences_pass_while_color_queries_are_removed() {
+        let input = b"\x1b]7;file:///tmp/work\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b]9;notice\x07\x1b]52;c;aGVsbG8=\x07\x1b]7501;status\x07\x1b]1337;File=inline=1:AA==\x07\x1b]11;?\x07after";
+        let want = b"\x1b]7;file:///tmp/work\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b]9;notice\x07\x1b]52;c;aGVsbG8=\x07\x1b]7501;status\x07\x1b]1337;File=inline=1:AA==\x07after";
+        let mut f = OutputFilter::default();
+        assert_eq!(f.feed(input), want);
+    }
+
+    #[test]
+    fn unsafe_kitty_media_are_dropped() {
+        for medium in [
+            b"f".as_slice(),
+            b"s".as_slice(),
+            b"t".as_slice(),
+            b"x".as_slice(),
+        ] {
+            let mut input = b"\x1b_Ga=T,t=".to_vec();
+            input.extend(medium);
+            input.extend(b";L2V0Yy9wYXNzd2Q=\x1b\\kept");
+            let mut f = OutputFilter::default();
+            assert_eq!(f.feed(&input), b"kept", "medium {medium:?}");
+        }
+    }
+
     #[test]
     fn filter_bounds_large_strings_and_recovers_after_st() {
         let mut f = OutputFilter::default();
