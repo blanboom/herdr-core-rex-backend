@@ -279,7 +279,7 @@ fn discover_from(
         let _ = (runtime_dir, uid);
         let sid = crate::ipc::owner_sid()
             .context("cannot identify this Windows account for the Rex pipe")?;
-        return Endpoint::parse(&format!(r"\.\pipe\rex-{sid}"));
+        return Endpoint::parse(&format!(r"\\.\pipe\rex-{sid}"));
     }
     #[cfg(unix)]
     {
@@ -1462,6 +1462,7 @@ pub(crate) mod tests {
             ("wss://[::1]:456/", "wss://[::1]:456"),
             ("wss://rex.example:443", "wss://rex.example"),
             ("  /tmp/rex.sock  ", "unix:///tmp/rex.sock"),
+            (r"\\.\pipe\rex-test", "npipe:////./pipe/rex-test"),
         ] {
             assert_eq!(Endpoint::parse(input).unwrap().origin, origin, "{input}");
         }
