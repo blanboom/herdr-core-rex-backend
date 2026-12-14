@@ -334,9 +334,7 @@ impl EventFilter {
         if self.children_of.is_none() && self.labels.is_empty() {
             return true;
         }
-        params["_record"]
-            .as_object()
-            .is_some_and(|_| self.matches_record(&params["_record"]))
+        self.matches_record(&params["_record"]) || self.matches_record(&params["_was"])
     }
 }
 
@@ -769,6 +767,7 @@ impl Inner {
         let mut clean = line.clone();
         if let Some(params) = clean["params"].as_object_mut() {
             params.remove("_record");
+            params.remove("_was");
         }
         let mut bytes = clean.to_string().into_bytes();
         bytes.push(b'\n');
@@ -779,6 +778,10 @@ impl Inner {
     }
 
     fn emit_terminal(s: &mut State, kind: &str, address: &str, mut data: Value) {
+        let was = data
+            .as_object_mut()
+            .and_then(|data| data.remove("_was"))
+            .map(|record| Self::shown(s, record));
         if data.get("address").is_some() {
             data = Self::shown(s, data);
         }
@@ -797,6 +800,9 @@ impl Inner {
         let mut params = json!({ "type": kind, "terminal": address, "data": data });
         if let Some(record) = record {
             params["_record"] = record;
+        }
+        if let Some(was) = was {
+            params["_was"] = was;
         }
         Self::emit(s, json!({ "method": "event", "params": params }));
     }
@@ -1161,9 +1167,9 @@ impl Inner {
                     return;
                 };
                 let mut s = self.lock();
-                if s.terminals.remove(block).is_some() {
+                if let Some(was) = s.terminals.remove(block) {
                     let address = Self::address(&s, block);
-                    Self::emit_terminal(&mut s, "removed", &address, json!({}));
+                    Self::emit_terminal(&mut s, "removed", &address, json!({ "_was": was }));
                 }
                 s.sessions.remove(block);
                 s.placeholders.retain(|b| b != block);
@@ -1608,6 +1614,7 @@ impl Inner {
         let Some(t) = s.terminals.get_mut(&key) else {
             return Err(rpc("not_found", format!("no terminal {address}")));
         };
+        let was = t.clone();
         for (k, v) in p["labels"].as_object().into_iter().flatten() {
             if v.is_null() || v.as_str() == Some("") {
                 if let Some(l) = t["labels"].as_object_mut() {
@@ -1622,7 +1629,7 @@ impl Inner {
             &mut s,
             "labels",
             address,
-            json!({ "labels": record["labels"], "record": record }),
+            json!({ "labels": record["labels"], "record": record, "_was": was }),
         );
         self.save(&s);
         Ok(Self::shown(&s, record))
