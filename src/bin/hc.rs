@@ -545,7 +545,10 @@ fn run_command(cli: &Cli) -> Result<i32> {
     match cmd {
         Cmd::ServeRex => unreachable!(),
         Cmd::Run(args) => {
-            let cwd = if args.on.is_none() {
+            let home_is_local = Endpoint::discover(None)
+                .map(|endpoint| endpoint.is_local())
+                .unwrap_or(true);
+            let cwd = if args.on.is_none() && home_is_local {
                 from_here(&args.cwd)
             } else {
                 args.cwd.clone()

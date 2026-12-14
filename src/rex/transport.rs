@@ -53,6 +53,10 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn is_local(&self) -> bool {
+        self.origin.starts_with("unix://") || self.origin.starts_with("npipe://")
+    }
+
     /// `configured` (settings.json `rex_server`: a socket path or origin), else
     /// `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock`
     /// (`/run/user/<uid>/rex/server.sock` without it). An empty value counts as

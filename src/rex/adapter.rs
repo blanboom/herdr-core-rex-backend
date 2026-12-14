@@ -1626,7 +1626,7 @@ impl Inner {
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect();
         let explicit_cwd = p["cwd"].as_str().unwrap_or_default();
-        let cwd = if explicit_cwd.is_empty() && self.lock().prefix.is_empty() {
+        let cwd = if explicit_cwd.is_empty() && self.endpoint.is_local() {
             std::env::current_dir()
                 .ok()
                 .map(|path| path.display().to_string())
