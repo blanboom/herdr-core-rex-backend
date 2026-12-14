@@ -579,63 +579,6 @@ fn start_ssh_rex(origin: &str, socket: Option<&str>) {
         .output();
 }
 
-fn connect_ssh_forward(origin: &str, socket: &str, deadline: Instant) -> Result<RexStream> {
-    let (destination, port, _) = ssh_parts(origin)?;
-    let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .context("cannot reserve an SSH forwarding port")?;
-    let address = reserve.local_addr()?;
-    drop(reserve);
-    let seconds = remaining(deadline)?.as_secs().clamp(1, 30).to_string();
-    let mut command = Command::new("ssh");
-    command
-        .arg("-T")
-        .arg("-N")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg("ExitOnForwardFailure=yes")
-        .arg("-o")
-        .arg(format!("ConnectTimeout={seconds}"));
-    if let Some(port) = port {
-        command.arg("-p").arg(port.to_string());
-    }
-    command
-        .arg("-L")
-        .arg(format!("{}:{}:{socket}", address.ip(), address.port()))
-        .arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .context("cannot run ssh (OpenSSH must be installed)")?;
-    let mut failure = None;
-    while Instant::now() < deadline {
-        match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
-            Ok(tcp) => {
-                tcp.set_nodelay(true)?;
-                tcp.set_read_timeout(Some(remaining(deadline)?))?;
-                tcp.set_write_timeout(Some(remaining(deadline)?))?;
-                return Ok(RexStream::Ssh(Box::new(SshStream { tcp, child })));
-            }
-            Err(error) => failure = Some(error),
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(anyhow!(
-                "ssh exited before opening the Rex forward: {status}"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(failure
-        .map(|error| error.into())
-        .unwrap_or_else(|| anyhow!("timed out connecting to the SSH Rex forward")))
-}
-
 fn copy_io(mut reader: impl Read, mut writer: impl Write) -> io::Result<u64> {
     // std::io::copy may choose a zero-copy path between sockets and pipes on
     // Linux. That path can block forever for SSH stdio, so copy explicitly.
@@ -714,18 +657,14 @@ fn relay_ssh(mut child: Child, deadline: Instant) -> Result<SshStream> {
 
 fn connect_ssh_once(origin: &str, posix: bool, deadline: Instant) -> Result<RexStream> {
     if posix {
+        // Probe/start Rex first, but always speak to it through the authenticated
+        // ssh process. Forwarding its socket to a local TCP port would expose
+        // terminal control to every other account on this machine.
         let explicit = ssh_parts(origin)?.2;
-        let socket = if let Some(socket) = explicit {
+        if let Some(socket) = explicit {
             start_ssh_rex(origin, Some(&socket));
-            Some(socket)
-        } else {
-            probe_ssh_socket(origin).or_else(|| {
-                start_ssh_rex(origin, None);
-                probe_ssh_socket(origin)
-            })
-        };
-        if let Some(socket) = socket.filter(|socket| !socket.contains('\\')) {
-            return connect_ssh_forward(origin, &socket, deadline);
+        } else if probe_ssh_socket(origin).is_none() {
+            start_ssh_rex(origin, None);
         }
     }
     let child = spawn_ssh(origin, posix, remaining(deadline)?)?;
