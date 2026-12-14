@@ -516,69 +516,6 @@ fn spawn_ssh(origin: &str, posix: bool, timeout: Duration) -> Result<Child> {
         .context("cannot run ssh (OpenSSH must be installed)")
 }
 
-fn probe_ssh_socket(origin: &str) -> Option<String> {
-    let (destination, port, _) = ssh_parts(origin).ok()?;
-    let mut command = Command::new("ssh");
-    command
-        .arg("-T")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg("ConnectTimeout=2");
-    if let Some(port) = port {
-        command.arg("-p").arg(port.to_string());
-    }
-    // Match Rex's own Unix discovery order. The path is printed only when the
-    // socket exists; the real connection still validates the server.
-    command.arg(destination).arg(
-        r#"if [ -n "$XDG_RUNTIME_DIR" ] && [ -S "$XDG_RUNTIME_DIR/rex/server.sock" ]; then printf %s "$XDG_RUNTIME_DIR/rex/server.sock"; elif [ -S "/run/user/$(id -u)/rex/server.sock" ]; then printf %s "/run/user/$(id -u)/rex/server.sock"; elif [ -S "$HOME/.local/state/rex/run/server.sock" ]; then printf %s "$HOME/.local/state/rex/run/server.sock"; elif [ -S "$HOME/Library/Application Support/rex/server.sock" ]; then printf %s "$HOME/Library/Application Support/rex/server.sock"; fi"#,
-    );
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|path| !path.is_empty())
-}
-
-fn start_ssh_rex(origin: &str, socket: Option<&str>) {
-    let Ok((destination, port, _)) = ssh_parts(origin) else {
-        return;
-    };
-    let options = socket.map_or(String::new(), |socket| {
-        format!(" -S {}", shell_quote(socket))
-    });
-    let remote = format!(
-        r#"if command -v rex >/dev/null 2>&1; then rex{options} server start >/dev/null 2>&1; elif [ -x "$HOME/.local/bin/rex" ]; then "$HOME/.local/bin/rex"{options} server start >/dev/null 2>&1; fi"#
-    );
-    let mut command = Command::new("ssh");
-    command
-        .arg("-T")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg("ConnectTimeout=3");
-    if let Some(port) = port {
-        command.arg("-p").arg(port.to_string());
-    }
-    let _ = command
-        .arg(destination)
-        .arg(remote)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-}
-
 fn copy_io(mut reader: impl Read, mut writer: impl Write) -> io::Result<u64> {
     // std::io::copy may choose a zero-copy path between sockets and pipes on
     // Linux. That path can block forever for SSH stdio, so copy explicitly.
@@ -656,17 +593,8 @@ fn relay_ssh(mut child: Child, deadline: Instant) -> Result<SshStream> {
 }
 
 fn connect_ssh_once(origin: &str, posix: bool, deadline: Instant) -> Result<RexStream> {
-    if posix {
-        // Probe/start Rex first, but always speak to it through the authenticated
-        // ssh process. Forwarding its socket to a local TCP port would expose
-        // terminal control to every other account on this machine.
-        let explicit = ssh_parts(origin)?.2;
-        if let Some(socket) = explicit {
-            start_ssh_rex(origin, Some(&socket));
-        } else if probe_ssh_socket(origin).is_none() {
-            start_ssh_rex(origin, None);
-        }
-    }
+    // Always speak to Rex through the authenticated ssh process; forwarding its
+    // socket to a local TCP port would expose terminal control to other users.
     let child = spawn_ssh(origin, posix, remaining(deadline)?)?;
     tracing::debug!("rex ssh child spawned for {origin}");
     relay_ssh(child, deadline).map(|stream| {

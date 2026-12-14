@@ -7,7 +7,6 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 pub fn rex_candidates() -> Vec<PathBuf> {
     #[cfg(unix)]
@@ -43,37 +42,60 @@ pub fn endpoint_reachable(endpoint: &Endpoint) -> bool {
     true
 }
 
-pub fn autostart_rex(endpoint: &Endpoint) -> Result<()> {
-    if !(endpoint.origin.starts_with("unix://") || endpoint.origin.starts_with("npipe://"))
-        || endpoint_reachable(endpoint)
-    {
-        return Ok(());
-    }
-    let mut errors = Vec::new();
-    for rex in rex_candidates() {
-        match Command::new(&rex)
-            .arg("-S")
-            .arg(&endpoint.origin)
-            .arg("__internal")
-            .arg("autostart-status")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
+fn waitable_connect_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::NotConnected
+            )
+        })
+    })
+}
+
+fn connect_when_rex_is_up(
+    endpoint: Endpoint,
+    state: PathBuf,
+) -> Result<std::sync::Arc<crate::hc::Core>> {
+    let mut reported = false;
+    loop {
+        if (endpoint.origin.starts_with("unix://") || endpoint.origin.starts_with("npipe://"))
+            && !endpoint_reachable(&endpoint)
         {
-            Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => errors.push(format!(
-                "{} exited with {}",
-                rex.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-            Err(error) => errors.push(format!("{}: {error}", rex.display())),
+            if !reported {
+                eprintln!(
+                    "herdr-rex-bridge: waiting for Rex at {} (not starting it)",
+                    endpoint.origin
+                );
+                reported = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
         }
+        return match adapter::connect_to(endpoint.clone(), state.clone()) {
+            Ok(core) => Ok(core),
+            Err(error)
+                if endpoint.origin.starts_with("ssh://") || waitable_connect_error(&error) =>
+            {
+                if !reported {
+                    eprintln!(
+                        "herdr-rex-bridge: waiting for Rex at {} (not starting it)",
+                        endpoint.origin
+                    );
+                    reported = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            Err(error) => Err(error),
+        };
     }
-    bail!(
-        "Rex is not running and could not be started ({})",
-        errors.join("; ")
-    )
 }
 
 pub fn connect_core(
@@ -96,8 +118,7 @@ pub fn connect_core(
         .or_else(|| std::env::home_dir().map(|p| p.join(".local/state/herdr-rex-bridge")))
         .context("set --state-dir")?;
     std::fs::create_dir_all(&dir)?;
-    autostart_rex(&endpoint)?;
-    let core = adapter::connect_to(endpoint, dir.join(format!("{key:016x}.json")))?;
+    let core = connect_when_rex_is_up(endpoint, dir.join(format!("{key:016x}.json")))?;
     let mut hello = core.hello.clone();
     hello["bridge_version"] = env!("CARGO_PKG_VERSION").into();
     Ok((core, hello, format!("{key:016x}")))

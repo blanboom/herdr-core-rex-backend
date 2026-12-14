@@ -65,9 +65,9 @@ hc events
 ```
 
 The first command starts `herdr-rex-bridge serve` when the endpoint is absent.
-The service discovers the standard Rex endpoint, starts Rex with
-`rex server start` when it is not running, and then listens at the standard
-herdr-core endpoint.
+The service discovers the standard Rex endpoint and waits for Rex to come up;
+it does not start or replace the Rex server. Once Rex accepts connections, the
+service listens at the standard herdr-core endpoint.
 
 Endpoint selection intentionally follows herdr-core: `HC_SOCKET` first, then
 configuration/session-specific runtime or state paths. Set `HC_SESSION` to keep
@@ -91,12 +91,10 @@ hc machine ls
 hc run --on workstation -- echo remote
 ```
 
-Bare SSH names probe the usual remote Rex socket paths. If no server is running,
-the bridge attempts `rex server start` remotely (using `rex` from `PATH` or
-`~/.local/bin/rex` when present). On POSIX remote servers it then uses OpenSSH
-local forwarding to the remote Unix socket. Explicit Unix-socket SSH endpoints
-are supported the same way. WebSocket endpoints (`ws:` and `wss:`) connect
-directly.
+SSH endpoints use OpenSSH's authenticated `rex __internal dial-stdio` channel;
+the remote `rex` command must be installed, and the bridge waits/retries when
+the remote server is not accepting connections yet. WebSocket endpoints (`ws:`
+and `wss:`) connect directly.
 
 The older low-level bridge executable remains available for protocol work:
 
@@ -133,7 +131,7 @@ Implemented Rex-backed behavior includes:
 - plain and framed event streams, including an initial snapshot for app clients
 - local Unix sockets and Windows named pipes
 - SSH and WebSocket Rex machines
-- Rex autostart for local servers and best-effort SSH server startup
+- waiting for local, SSH, and WebSocket Rex servers without starting them
 - herdr-core endpoint discovery, including `HC_SESSION` and `HC_SOCKET`
 
 Herdr-specific operations that have no Rex equivalent fail explicitly instead of

@@ -120,7 +120,19 @@ class SmokeTest(unittest.TestCase):
                 result = hc("--json", *args)
                 return json.loads(result.stdout)
             try:
-                status = hc_json("server", "status")
+                waiting = subprocess.Popen(
+                    [str(HC), "--json", "server", "status"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                time.sleep(.7)
+                self.assertIsNone(waiting.poll(), "hc must wait for Rex rather than fail or start it")
+                self.assertFalse((root / "rex-run" / "server.sock").exists())
+                started = subprocess.run(
+                    ["rex", "--autostart=false", "-S", endpoint, "server", "start"],
+                    env=env, capture_output=True, timeout=10)
+                self.assertEqual(started.returncode, 0, started.stderr.decode())
+                waiting_out, waiting_err = waiting.communicate(timeout=15)
+                self.assertEqual(waiting.returncode, 0, waiting_err.decode())
+                status = json.loads(waiting_out)
                 self.assertEqual(status["backend"], "rex")
                 self.assertEqual(status["endpoint"], endpoint)
                 bridge_pid = status["pid"]
@@ -277,7 +289,7 @@ class SmokeTest(unittest.TestCase):
                     self.assertEqual(stock_read.returncode, 0, stock_read.stderr.decode())
                     self.assertIn("smoke-typed", stock_read.stdout.decode())
                     self.assertNotIn(b'"complete"', stock_read.stdout)
-                print("PASS: autostart, hc commands, stock-hc socket compatibility, framed attach and input")
+                print("PASS: Rex waiting, hc commands, stock-hc socket compatibility, framed attach and input")
             finally:
                 if framed:
                     framed.close()

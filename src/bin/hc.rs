@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -398,7 +398,7 @@ fn validate(stream: ipc::Stream) -> Result<Rpc> {
     Ok(rpc)
 }
 
-fn spawn_bridge() -> Result<()> {
+fn spawn_bridge() -> Result<std::process::Child> {
     let exe = std::env::current_exe().context("cannot find this hc executable")?;
     let paths = hc_paths::from_env()?;
     hc_paths::create_private_dir(&paths.state)?;
@@ -413,29 +413,30 @@ fn spawn_bridge() -> Result<()> {
         .stdout(log)
         .stderr(err)
         .spawn()
-        .context("cannot start the Rex-backed hc service")?;
-    Ok(())
+        .context("cannot start the Rex-backed hc service")
 }
 
 fn connect_stream() -> Result<ipc::Stream> {
     let paths = hc_paths::from_env()?;
-    let start = Instant::now();
-    let mut spawned = false;
+    let mut bridge = None;
     loop {
         match ipc::connect(&paths.socket) {
             Ok(stream) => return Ok(stream),
-            Err(_) if !spawned => {
-                spawn_bridge()?;
-                spawned = true;
+            Err(_) if bridge.is_none() => {
+                bridge = Some(spawn_bridge()?);
             }
-            Err(error) if start.elapsed() > Duration::from_secs(15) => {
-                return Err(error).context(format!(
-                    "the Rex-backed hc service did not start at {}; see {}",
-                    paths.socket.display(),
-                    paths.state.join("rex-bridge.log").display()
-                ));
+            Err(error) => {
+                if let Some(child) = bridge.as_mut()
+                    && child.try_wait().ok().flatten().is_some()
+                {
+                    return Err(error).context(format!(
+                        "the Rex-backed hc service exited before serving {}; see {}",
+                        paths.socket.display(),
+                        paths.state.join("rex-bridge.log").display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
