@@ -1402,13 +1402,20 @@ impl Inner {
                 let Some(block) = p["block_id"].as_str() else {
                     return;
                 };
-                let mut s = self.lock();
-                if let Some(was) = s.terminals.remove(block) {
-                    let address = Self::address(&s, block);
-                    Self::emit_terminal(&mut s, "removed", &address, json!({ "_was": was }));
+                let removed = {
+                    let mut s = self.lock();
+                    let removed = s.terminals.remove(block).map(|was| {
+                        let address = Self::address(&s, block);
+                        Self::emit_terminal(&mut s, "removed", &address, json!({ "_was": was }));
+                        address
+                    });
+                    s.sessions.remove(block);
+                    s.placeholders.retain(|b| b != block);
+                    removed
+                };
+                if let Some(address) = removed {
+                    self.remove_put_files(&address);
                 }
-                s.sessions.remove(block);
-                s.placeholders.retain(|b| b != block);
             }
             "block_event" => {
                 let Some(block) = p["block_id"].as_str() else {
@@ -2081,6 +2088,7 @@ impl Inner {
         Self::emit_terminal(&mut s, "removed", &removed, json!({ "_was": record }));
         self.save(&s);
         drop(s);
+        self.remove_put_files(&removed);
         if let Some((session, block)) = backing {
             let _ = self.call(
                 "block.close",
@@ -2394,11 +2402,7 @@ impl Inner {
                     )
                 })?
         } else if self.endpoint.is_local() {
-            let root = self
-                .saved
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("files");
+            let root = self.files_root();
             put::stage_local(&root, &terminal, name, &bytes)
                 .map_err(|e| rpc("internal", format!("cannot write the file: {e}")))?
                 .display()
@@ -2410,6 +2414,33 @@ impl Inner {
             ));
         };
         Ok(json!({ "path": path, "bytes": bytes.len() }))
+    }
+
+    fn files_root(&self) -> std::path::PathBuf {
+        self.saved
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("files")
+    }
+
+    /// Removes staged files whose terminal record has gone. Cleanup is best
+    /// effort: losing the SSH connection must not keep Rex from closing blocks.
+    fn remove_put_files(&self, terminal: &str) {
+        if put::check_remote_parts(terminal, "file").is_err() {
+            return;
+        }
+        if self.endpoint.origin.starts_with("ssh://") {
+            if let Err(error) = super::transport::remove_ssh_tree(&self.endpoint.origin, terminal) {
+                tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
+            }
+        } else if self.endpoint.is_local() {
+            let dir = self.files_root().join(terminal);
+            if let Err(error) = std::fs::remove_dir_all(&dir)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("cannot remove uploaded files for {terminal}: {error}");
+            }
+        }
     }
 
     // ---- the layout document ----------------------------------------------

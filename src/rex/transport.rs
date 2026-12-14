@@ -672,18 +672,52 @@ pub(crate) fn write_ssh_file(
     // syntax is not valid in Fish and other non-POSIX login shells, so run the
     // upload script explicitly in sh; Windows falls back to PowerShell below.
     let posix = format!("sh -c {}", shell_quote(&script));
-    if let Some(path) = ssh_file_command(&destination, port, &posix, bytes)? {
+    if let Some(path) =
+        ssh_file_command(&destination, port, &posix, bytes)?.and_then(|stdout| remote_path(&stdout))
+    {
         return Ok(path);
     }
 
     let script = format!(
         "$ErrorActionPreference='Stop'; $dir = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{terminal}'; [System.IO.Directory]::CreateDirectory($dir) | Out-Null; $path = Join-Path $dir '{filename}'; $stdin = [Console]::OpenStandardInput(); $file = [System.IO.File]::Open($path,[System.IO.FileMode]::CreateNew,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None); try {{ $stdin.CopyTo($file) }} finally {{ $file.Dispose() }}; [Console]::Out.WriteLine($path)"
     );
+    let windows = powershell_command(&script);
+    ssh_file_command(&destination, port, &windows, bytes)?
+        .and_then(|stdout| remote_path(&stdout))
+        .context("the remote SSH server could not receive the file as a POSIX or Windows host")
+}
+
+/// Removes one terminal's staged files on an SSH machine. Missing files are a
+/// successful cleanup; failure only means the machine could not be cleaned.
+pub(crate) fn remove_ssh_tree(origin: &str, terminal: &str) -> Result<()> {
+    crate::rex::put::check_remote_parts(terminal, "file")?;
+    let (destination, port, _) = ssh_parts(origin)?;
+    let script = format!("rm -rf -- \"$HOME/.local/state/herdr-rex-bridge/files/{terminal}\"");
+    let posix = format!("sh -c {}", shell_quote(&script));
+    if ssh_file_command(&destination, port, &posix, &[])?.is_some() {
+        return Ok(());
+    }
+
+    let script = format!(
+        "$path = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{terminal}'; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue"
+    );
+    let windows = powershell_command(&script);
+    if ssh_file_command(&destination, port, &windows, &[])?.is_some() {
+        Ok(())
+    } else {
+        bail!("the remote SSH server could not remove the terminal's uploaded files")
+    }
+}
+
+fn remote_path(stdout: &str) -> Option<String> {
+    let path = stdout.lines().next().unwrap_or_default().trim().to_owned();
+    (!path.is_empty() && !path.bytes().any(|b| b < 0x20)).then_some(path)
+}
+
+fn powershell_command(script: &str) -> String {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    let windows = format!("powershell -NoProfile -EncodedCommand {encoded}");
-    ssh_file_command(&destination, port, &windows, bytes)?
-        .context("the remote SSH server could not receive the file as a POSIX or Windows host")
+    format!("powershell -NoProfile -EncodedCommand {encoded}")
 }
 
 fn ssh_file_command(
@@ -735,12 +769,8 @@ fn ssh_file_command(
     if let Some(error) = write_error {
         bail!("cannot send the file over SSH: {error}");
     }
-    let stdout = String::from_utf8(output.stdout).context("the SSH file path is not UTF-8")?;
-    let path = stdout.lines().next().unwrap_or_default().trim().to_owned();
-    if path.is_empty() || path.bytes().any(|b| b < 0x20) {
-        return Ok(None);
-    }
-    Ok(Some(path))
+    let stdout = String::from_utf8(output.stdout).context("the SSH answer is not UTF-8")?;
+    Ok(Some(stdout))
 }
 
 /// Verifies against the system's roots, loaded once.
