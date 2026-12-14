@@ -311,6 +311,10 @@ struct Saved {
     /// Next herdr-core terminal id; persisted so restart never reuses one.
     #[serde(default)]
     next_terminal: u32,
+    /// Pre-t<number> development addresses kept only so programs started with
+    /// them in HC_TERMINAL_ID can still name themselves.
+    #[serde(default)]
+    legacy_aliases: BTreeMap<String, String>,
     #[serde(default)]
     extras: BTreeMap<String, SpaceExtra>,
     #[serde(default)]
@@ -409,6 +413,7 @@ struct State {
     doc: Value,
     version: u64,
     aliases: Aliases,
+    legacy_aliases: HashMap<String, String>,
     terminal_meta: BTreeMap<String, Value>,
     core: Option<CoreIdentity>,
     extras: BTreeMap<String, SpaceExtra>,
@@ -608,7 +613,8 @@ impl Inner {
             next_pending += 1;
             let new = terminal_address(next_pending);
             saved.aliases.remove(&old);
-            saved.aliases.insert(new.clone(), rex);
+            saved.aliases.insert(new.clone(), rex.clone());
+            saved.legacy_aliases.insert(old, rex);
             if let Some(meta) = saved.terminal_meta.remove(&old) {
                 saved.terminal_meta.insert(new, meta);
             }
@@ -617,6 +623,7 @@ impl Inner {
         let mut state = State {
             core: saved.core,
             terminal_meta: saved.terminal_meta,
+            legacy_aliases: saved.legacy_aliases.into_iter().collect(),
             extras: saved.extras,
             mod_panes: saved.mod_panes,
             hub,
@@ -912,6 +919,8 @@ impl Inner {
             address.to_owned()
         } else if let Some(key) = named() {
             key
+        } else if let Some(block) = s.legacy_aliases.get(address) {
+            block.clone()
         } else {
             s.aliases.rex(address).to_owned()
         };
@@ -2243,6 +2252,11 @@ impl Inner {
                 .collect(),
             terminal_meta,
             next_terminal: s.next_pending,
+            legacy_aliases: s
+                .legacy_aliases
+                .iter()
+                .map(|(h, r)| (h.clone(), r.clone()))
+                .collect(),
             extras: s.extras.clone(),
             mod_panes: s.mod_panes.clone(),
         };
@@ -2276,6 +2290,7 @@ impl Inner {
                 s.terminal_meta.remove(&herdr);
             }
         }
+        s.legacy_aliases.retain(|_, rex| live.contains(rex));
         s.extras.retain(|session, _| live.contains(session));
         self.save(&s);
     }
