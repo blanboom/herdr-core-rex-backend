@@ -981,6 +981,20 @@ impl Inner {
         Self::terminal_key(s, address)
     }
 
+    const RECORD_META_KEYS: &[&str] = &[
+        "name",
+        "labels",
+        "argv",
+        "cwd",
+        "created_ms",
+        "parent",
+        "keep",
+        "notify",
+        "die_with_parent",
+        "rm",
+        "template",
+    ];
+
     fn fresh_record(
         address: &str,
         name: &Value,
@@ -1001,10 +1015,23 @@ impl Inner {
             "rows": 0,
             "title": "",
             "status": null,
+            "status_ms": null,
             "records": {},
             "reported": false,
             "turn": 0,
-            "keep": true,
+            "template": null,
+            "parent": null,
+            "notify": true,
+            "die_with_parent": false,
+            "rm": false,
+            "keep": false,
+            "pid": null,
+            "exit_code": null,
+            "signal": null,
+            "reason": null,
+            "finished_ms": null,
+            "foreground": null,
+            "identity": "ghostty",
         })
     }
 
@@ -1031,7 +1058,7 @@ impl Inner {
             // the bridge's saved metadata is.
             let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
             if let Some(meta) = s.terminal_meta.get(&address).cloned() {
-                for key in ["name", "labels", "argv", "cwd", "created_ms", "parent"] {
+                for key in Self::RECORD_META_KEYS {
                     if let Some(value) = meta.get(key) {
                         record[key] = value.clone();
                     }
@@ -1668,6 +1695,9 @@ impl Inner {
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
         let mut record =
             Self::fresh_record(&address, &record_name, labels.clone(), &effective_argv, cwd);
+        record["keep"] = p["keep"].as_bool().unwrap_or(false).into();
+        record["rm"] = p["rm"].as_bool().unwrap_or(false).into();
+        record["notify"] = (!p["no_notify"].as_bool().unwrap_or(false)).into();
         if p["no_parent"] != true {
             let explicit = p["parent"].as_str().filter(|parent| !parent.is_empty());
             let caller = p["caller"].as_str().filter(|caller| !caller.is_empty());
@@ -1701,6 +1731,8 @@ impl Inner {
                 }
             }
         }
+        record["die_with_parent"] =
+            (!record["parent"].is_null() && !p["outlive_parent"].as_bool().unwrap_or(false)).into();
         // Known by its address until a document or an attach makes its block.
         s.terminals.insert(address.clone(), record.clone());
         s.pending.insert(
@@ -2302,17 +2334,15 @@ impl Inner {
                 .filter(|(key, _)| !matches!(key.as_str(), "herdr.space" | "herdr.tab"))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<Map<String, Value>>();
-            Some((
-                address,
-                json!({
-                    "name": record["name"],
-                    "labels": labels,
-                    "argv": record["argv"],
-                    "cwd": record["cwd"],
-                    "created_ms": record["created_ms"],
-                    "parent": record["parent"],
-                }),
-            ))
+            let mut meta = Map::new();
+            for key in Self::RECORD_META_KEYS {
+                if key == &"labels" {
+                    meta.insert((*key).to_owned(), Value::Object(labels.clone()));
+                } else {
+                    meta.insert((*key).to_owned(), record[*key].clone());
+                }
+            }
+            Some((address, Value::Object(meta)))
         }));
         let saved = Saved {
             core: s.core.clone(),
