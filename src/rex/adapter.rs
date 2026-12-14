@@ -183,6 +183,29 @@ fn output_tail(text: String, address: &str) -> String {
 
 /// The part of `current` printed after the earlier snapshot `before`, using
 /// their longest suffix/prefix overlap when scrollback has trimmed the front.
+fn utf8_tail(s: &str, bytes: usize) -> &str {
+    if s.len() <= bytes {
+        return s;
+    }
+    let mut start = s.len() - bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Whether newly appended output completes `want`, remembering enough of the
+/// previous fragment to catch a marker split across two reads.
+fn output_match(tail: &str, fragment: &str, want: &str) -> (bool, String) {
+    let mut haystack = String::with_capacity(tail.len() + fragment.len());
+    haystack.push_str(tail);
+    haystack.push_str(fragment);
+    let found = haystack.contains(want);
+    let keep = want.len().saturating_sub(1).min(4096);
+    let next = utf8_tail(&haystack, keep).to_owned();
+    (found, next)
+}
+
 fn appended_text<'a>(before: &str, current: &'a str) -> &'a str {
     if let Some(stripped) = current.strip_prefix(before) {
         return stripped;
@@ -1688,6 +1711,7 @@ impl Inner {
     ) -> Result<Value> {
         let deadline = Instant::now() + timeout;
         let mut saw_working = false;
+        let mut output_tail = String::new();
         let mut seen = output.map(|_| {
             self.read(&json!({ "terminal": address, "lines": 1000 }))
                 .ok()
@@ -1724,7 +1748,9 @@ impl Inner {
                 let new_text = seen
                     .as_deref()
                     .map_or(text.as_str(), |before| appended_text(before, &text));
-                if new_text.contains(want) {
+                let (matched, next_tail) = output_match(&output_tail, new_text, want);
+                output_tail = next_tail;
+                if matched {
                     let (_, turn, _, _, _) = self.status_of(address);
                     return Ok(json!({
                         "terminal": address, "ended": true, "reason": "output",
