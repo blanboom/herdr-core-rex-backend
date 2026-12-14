@@ -2110,30 +2110,29 @@ impl Inner {
     }
 
     fn save(&self, s: &State) {
-        let terminal_meta = s
-            .terminals
-            .values()
-            .filter_map(|record| {
-                let address = record["address"].as_str()?.to_owned();
-                let labels = record["labels"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(key, _)| !matches!(key.as_str(), "herdr.space" | "herdr.tab"))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect::<Map<String, Value>>();
-                Some((
-                    address,
-                    json!({
-                        "name": record["name"],
-                        "labels": labels,
-                        "argv": record["argv"],
-                        "cwd": record["cwd"],
-                        "created_ms": record["created_ms"],
-                    }),
-                ))
-            })
-            .collect();
+        // Keep metadata for terminals missing from one incomplete inventory:
+        // a transient Rex list failure must not erase names across restarts.
+        let mut terminal_meta = s.terminal_meta.clone();
+        terminal_meta.extend(s.terminals.values().filter_map(|record| {
+            let address = record["address"].as_str()?.to_owned();
+            let labels = record["labels"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !matches!(key.as_str(), "herdr.space" | "herdr.tab"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Map<String, Value>>();
+            Some((
+                address,
+                json!({
+                    "name": record["name"],
+                    "labels": labels,
+                    "argv": record["argv"],
+                    "cwd": record["cwd"],
+                    "created_ms": record["created_ms"],
+                }),
+            ))
+        }));
         let saved = Saved {
             core: s.core.clone(),
             aliases: s
