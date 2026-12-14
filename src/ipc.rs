@@ -64,6 +64,16 @@ mod unix {
         UnixStream::connect(path).map(Stream)
     }
 
+    fn listener(inner: UnixListener, path: &Path) -> io::Result<Listener> {
+        use std::os::unix::fs::PermissionsExt;
+        // The socket is terminal control: never inherit a permissive umask.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(Listener {
+            inner,
+            path: path.to_path_buf(),
+        })
+    }
+
     pub fn bind(path: &Path) -> io::Result<Listener> {
         if let Some(parent) = path.parent() {
             use std::os::unix::fs::DirBuilderExt;
@@ -73,10 +83,7 @@ mod unix {
                 .create(parent)?;
         }
         match UnixListener::bind(path) {
-            Ok(inner) => Ok(Listener {
-                inner,
-                path: path.to_path_buf(),
-            }),
+            Ok(inner) => listener(inner, path),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 if connect(path).is_ok() {
                     return Err(io::Error::new(
@@ -86,10 +93,7 @@ mod unix {
                 }
                 // A stale filesystem socket survives a crash; nothing can accept on it.
                 fs::remove_file(path)?;
-                UnixListener::bind(path).map(|inner| Listener {
-                    inner,
-                    path: path.to_path_buf(),
-                })
+                UnixListener::bind(path).and_then(|inner| listener(inner, path))
             }
             Err(error) => Err(error),
         }
