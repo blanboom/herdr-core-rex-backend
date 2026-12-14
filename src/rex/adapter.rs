@@ -1056,6 +1056,10 @@ impl Inner {
             "finished_ms": null,
             "foreground": null,
             "identity": "ghostty",
+            "first_message": null,
+            "paste_gap_ms": null,
+            "stop": null,
+            "submit": null,
         })
     }
 
@@ -1272,19 +1276,21 @@ impl Inner {
         let Some(t) = s.terminals.get(block) else {
             return;
         };
-        let (status, records, reported, turn) = (
+        let (status, records, reported, turn, status_ms, state) = (
             t["status"].clone(),
             t["records"].clone(),
             t["reported"].clone(),
             t["turn"].clone(),
+            t["status_ms"].clone(),
+            t["status"]["state"].clone(),
         );
         Self::emit_terminal(
             s,
             "status",
             &address,
-            json!({ "status": status, "records": records, "reported": reported }),
+            json!({ "status": status, "records": records, "reported": reported, "status_ms": status_ms }),
         );
-        Self::emit_terminal(s, "turn", &address, json!({ "turn": turn }));
+        Self::emit_terminal(s, "turn", &address, json!({ "turn": turn, "state": state }));
     }
 
     // ---- events ------------------------------------------------------------
@@ -1839,10 +1845,18 @@ impl Inner {
     /// Every terminal record as Herdr sees it (`all`: finished ones too).
     fn records(&self, all: bool) -> Vec<Value> {
         let s = self.lock();
-        s.terminals
+        let mut records: Vec<Value> = s
+            .terminals
             .values()
             .filter(|t| all || t["state"] == "live")
-            .map(|t| Self::shown(&s, t.clone()))
+            .cloned()
+            .collect();
+        records.sort_by_key(|record| {
+            parse_terminal_id(record["address"].as_str().unwrap_or_default()).unwrap_or(u32::MAX)
+        });
+        records
+            .into_iter()
+            .map(|record| Self::shown(&s, record))
             .collect()
     }
 
@@ -1882,6 +1896,24 @@ impl Inner {
         )
         .map_err(|e| translate("block.close", &e))?;
         Ok(json!({}))
+    }
+
+    fn keep(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let keep = p["keep"].as_bool().unwrap_or(true);
+        let mut s = self.lock();
+        let key = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
+        let Some(t) = s.terminals.get_mut(&key) else {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        };
+        if t["state"] != "live" {
+            return Err(rpc("invalid_params", "only live terminals can be kept"));
+        }
+        t["keep"] = keep.into();
+        let record = t.clone();
+        Self::emit_terminal(&mut s, "keep", address, json!({ "keep": keep }));
+        self.save(&s);
+        Ok(Self::shown(&s, record))
     }
 
     fn label(&self, p: &Value) -> Result<Value> {
@@ -3074,10 +3106,15 @@ impl Link for RexLink {
                     "machines": machines,
                 }))
             }
-            // Rex keeps every terminal until it's closed: keep changes nothing.
-            "terminal.get" | "terminal.keep" => {
+            "terminal.get" => {
                 let (server, local) = self.route(address)?;
                 server.record(local)
+            }
+            "terminal.keep" => {
+                let (server, local) = self.route(address)?;
+                let mut params = params.clone();
+                params["terminal"] = local.into();
+                server.keep(&params)
             }
             "terminal.kill" => {
                 let (server, local) = self.route(address)?;
