@@ -2959,7 +2959,21 @@ impl Link for RexLink {
     fn call_timeout(&self, method: &str, params: Value, _timeout: Duration) -> Result<Value> {
         let address = params["terminal"].as_str().unwrap_or_default();
         match method {
-            "terminal.run" => self.on(&params)?.run(&params),
+            "terminal.run" => {
+                let mut params = params.clone();
+                if params["on"]
+                    .as_str()
+                    .is_some_and(|machine| !machine.is_empty())
+                    && let Some(caller) = params["caller"]
+                        .as_str()
+                        .filter(|caller| !caller.is_empty() && !caller.contains('/'))
+                {
+                    // A bare id names a terminal on the caller's home core, not
+                    // an unrelated twin on the destination machine.
+                    params["caller"] = format!("{}/{caller}", self.core.id).into();
+                }
+                self.on(&params)?.run(&params)
+            }
             "terminal.list" => {
                 let all = params["all"].as_bool().unwrap_or(false);
                 let servers = if let Some(machine) = params["on"].as_str().filter(|m| !m.is_empty())
