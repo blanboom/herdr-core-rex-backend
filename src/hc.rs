@@ -17,6 +17,7 @@ pub const USES: &[&str] = &[
     "terminal.wait",
     "terminal.keys",
     "terminal.interrupt",
+    "terminal.put",
     "doc.get",
     "doc.set",
     "events.subscribe",

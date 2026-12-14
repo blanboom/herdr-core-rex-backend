@@ -7,6 +7,7 @@
 //! blocking, routes responses by id and hands every event to `events()`.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -649,6 +650,93 @@ fn connect_ssh(origin: &str, deadline: Instant) -> Result<RexStream> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Writes `bytes` beside a terminal on an SSH machine and returns the path the
+/// remote machine sees. POSIX servers stream the bytes into a guarded shell
+/// redirection; Windows OpenSSH servers get the same bytes through PowerShell.
+/// Filenames are generated with randomness and opened no-replace, so a put can
+/// fail but can never overwrite another upload.
+pub(crate) fn write_ssh_file(
+    origin: &str,
+    terminal: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    crate::rex::put::check_remote_parts(terminal, filename)?;
+    let (destination, port, _) = ssh_parts(origin)?;
+    let posix = format!(
+        "dir=\"$HOME/.local/state/herdr-rex-bridge/files/{terminal}\"; umask 077; mkdir -p \"$dir\" || exit 1; set -C; cat > \"$dir/{filename}\" && printf '%s\\n' \"$dir/{filename}\""
+    );
+    if let Some(path) = ssh_file_command(&destination, port, &posix, bytes)? {
+        return Ok(path);
+    }
+
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $dir = Join-Path $env:USERPROFILE '.local\\state\\herdr-rex-bridge\\files\\{terminal}'; [System.IO.Directory]::CreateDirectory($dir) | Out-Null; $path = Join-Path $dir '{filename}'; $stdin = [Console]::OpenStandardInput(); $file = [System.IO.File]::Open($path,[System.IO.FileMode]::CreateNew,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None); try {{ $stdin.CopyTo($file) }} finally {{ $file.Dispose() }}; [Console]::Out.WriteLine($path)"
+    );
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let windows = format!("powershell -NoProfile -EncodedCommand {encoded}");
+    ssh_file_command(&destination, port, &windows, bytes)?
+        .context("the remote SSH server could not receive the file as a POSIX or Windows host")
+}
+
+fn ssh_file_command(
+    destination: &str,
+    port: Option<u16>,
+    remote_command: &str,
+    bytes: &[u8],
+) -> Result<Option<String>> {
+    let mut command = Command::new("ssh");
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ConnectTimeout=10");
+    if let Some(port) = port {
+        command.arg("-p").arg(port.to_string());
+    }
+    command
+        .arg(destination)
+        .arg(remote_command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .context("cannot run ssh (OpenSSH must be installed)")?;
+    let write_error = match child.stdin.take() {
+        Some(mut stdin) => {
+            let result = stdin.write_all(bytes);
+            drop(stdin);
+            result.err()
+        }
+        None => None,
+    };
+    let output = child
+        .wait_with_output()
+        .context("cannot finish the SSH file write")?;
+    if !output.status.success() {
+        tracing::debug!(
+            "ssh file write command failed: status={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(None);
+    }
+    if let Some(error) = write_error {
+        bail!("cannot send the file over SSH: {error}");
+    }
+    let stdout = String::from_utf8(output.stdout).context("the SSH file path is not UTF-8")?;
+    let path = stdout.lines().next().unwrap_or_default().trim().to_owned();
+    if path.is_empty() || path.bytes().any(|b| b < 0x20) {
+        return Ok(None);
+    }
+    Ok(Some(path))
 }
 
 /// Verifies against the system's roots, loaded once.

@@ -132,6 +132,8 @@ Implemented Rex-backed behavior includes:
 - Kitty graphics for direct pixel data, both live and when a visible screen is
   reattached; file, temporary-file, and shared-memory image media are dropped
   because they must never be resolved on the viewer's machine
+- `hc put` / `terminal.put` for pasted images and files, including ssh-backed
+  remote machines
 - plain and framed event streams, including an initial snapshot for app clients
 - local Unix sockets and Windows named pipes
 - SSH and WebSocket Rex machines
@@ -140,10 +142,12 @@ Implemented Rex-backed behavior includes:
 
 Herdr-specific operations that have no Rex equivalent fail explicitly instead of
 pretending to succeed. This currently includes host file transfer/editing,
-`machine.exec`, templates, direct machine update, `terminal.put`, and stock
-core-only server lifecycle operations such as replacing or restarting the shared
-endpoint. `terminal.keep` is exposed for syntax compatibility, but Rex already
-owns process persistence.
+`machine.exec`, templates, direct machine update, and stock core-only server
+lifecycle operations such as replacing or restarting the shared endpoint.
+`terminal.keep` is exposed for syntax compatibility, but Rex already owns
+process persistence. `terminal.put` works on local endpoints and ssh-backed
+machines; a direct remote WebSocket endpoint has no filesystem channel and
+refuses it explicitly.
 
 This is not a reimplementation of every Rex UI feature. Rex objects and actions
 that have no herdr-core representation (for example floating layers, nonterminal
@@ -153,7 +157,8 @@ The bridge does not destroy them and Rex clients can continue to use them.
 Image compatibility is intentionally conservative. Direct Kitty image data is
 rewritten with quiet responses so Rex remains the single program-facing terminal
 that answers graphics queries. Visible non-virtual placements are reconstructed
-on snapshot attach. Images outside the viewport, virtual Unicode-placeholder
+on snapshot attach, including the visible part of placements partly scrolled
+outside the viewport. Entirely offscreen placements, virtual Unicode-placeholder
 placements and animation timelines are not fully reconstructed yet; live image
 updates after attach still pass when they use direct pixel data.
 

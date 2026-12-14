@@ -8,6 +8,7 @@
 
 use super::data::{DataClosed, DataConn, DataStop};
 use super::project::{self, Aliases, Bind, Pending, SpaceExtra, Step};
+use super::put;
 use super::stream::{Decoder, Piece};
 use super::transport::{Control, Endpoint, Event, RexError};
 use crate::hc::{self, Attached, Core, Kind, Link, RpcError, Stream};
@@ -2352,6 +2353,65 @@ impl Inner {
         self.wait_for(address, p["output"].as_str(), None, timeout)
     }
 
+    /// `terminal.put`: stock hc's file staging contract, on the machine that
+    /// owns the terminal. SSH machines receive the bytes through their already
+    /// authenticated SSH access; direct remote WebSocket endpoints have no
+    /// filesystem channel and are refused rather than returning a wrong path.
+    fn put(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let encoded = p["data"].as_str().unwrap_or_default();
+        if encoded.len() / 4 * 3 > put::MAX_BYTES + 3 {
+            return Err(rpc("invalid_params", "at most 8 MB per put"));
+        }
+        let bytes = put::decode(encoded)
+            .map_err(|e| rpc("invalid_params", format!("terminal.put: {e:#}")))?;
+        let terminal = {
+            let s = self.lock();
+            let Some(key) = Self::terminal_key(&s, address) else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            let Some(record) = s.terminals.get(&key) else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            if record["state"] != "live" {
+                let shown = record["address"].as_str().unwrap_or(address);
+                return Err(rpc("finished", format!("{shown} has finished")));
+            }
+            record["address"].as_str().unwrap_or_default().to_owned()
+        };
+        if terminal.is_empty() {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        }
+        let name = p["name"].as_str().unwrap_or_default();
+        let path = if self.endpoint.origin.starts_with("ssh://") {
+            let filename = put::remote_name(name)
+                .map_err(|e| rpc("internal", format!("cannot name the remote file: {e:#}")))?;
+            super::transport::write_ssh_file(&self.endpoint.origin, &terminal, &filename, &bytes)
+                .map_err(|e| {
+                    rpc(
+                        "unavailable",
+                        format!("cannot write the file on the terminal's machine: {e:#}"),
+                    )
+                })?
+        } else if self.endpoint.is_local() {
+            let root = self
+                .saved
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("files");
+            put::stage_local(&root, &terminal, name, &bytes)
+                .map_err(|e| rpc("internal", format!("cannot write the file: {e}")))?
+                .display()
+                .to_string()
+        } else {
+            return Err(rpc(
+                "unsupported",
+                "terminal.put needs a local Rex endpoint or an ssh:// machine; direct remote WebSocket endpoints cannot receive files",
+            ));
+        };
+        Ok(json!({ "path": path, "bytes": bytes.len() }))
+    }
+
     // ---- the layout document ----------------------------------------------
 
     /// The views in session order, each with the terminal blocks running in
@@ -3218,7 +3278,7 @@ impl Link for RexLink {
                 server.label(&params)
             }
             "terminal.read" | "terminal.send" | "terminal.keys" | "terminal.interrupt"
-            | "terminal.wait" | "terminal.rm" => {
+            | "terminal.wait" | "terminal.rm" | "terminal.put" => {
                 let (server, local) = self.route(address)?;
                 let mut params = params.clone();
                 params["terminal"] = local.into();
@@ -3228,6 +3288,7 @@ impl Link for RexLink {
                     "terminal.keys" => server.keys(&params),
                     "terminal.interrupt" => server.interrupt(&params),
                     "terminal.wait" => server.wait_hc(&params),
+                    "terminal.put" => server.put(&params),
                     _ => server.rm(&params),
                 }
             }

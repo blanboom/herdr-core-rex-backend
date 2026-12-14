@@ -246,6 +246,18 @@ class SmokeTest(unittest.TestCase):
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)
+                upload = root / "pasted image.PNG"
+                payload = bytes([0x89, 80, 78, 71, 0, 1, 2, 3, 255])
+                upload.write_bytes(payload)
+                put_out = subprocess.run(
+                    [str(HC), "put", "--json", "interactive", str(upload)],
+                    env=env, capture_output=True, timeout=20)
+                self.assertEqual(put_out.returncode, 0, put_out.stderr.decode())
+                put = json.loads(put_out.stdout)
+                self.assertEqual(put["bytes"], len(payload))
+                put_path = pathlib.Path(put["path"])
+                self.assertEqual(put_path.read_bytes(), payload)
+                self.assertEqual(put_path.suffix, ".PNG")
                 plain_read = hc("read", "interactive")
                 self.assertIn("smoke-typed", plain_read.stdout.decode())
                 self.assertNotIn(b'"complete"', plain_read.stdout)
@@ -314,6 +326,10 @@ class SmokeTest(unittest.TestCase):
                     "run", "--on", "remote1", "--name", "remote-child", "true")
                 self.assertEqual(remote_child["parent"], interactive_run["address"])
                 self.assertEqual(remote_child["die_with_parent"], True)
+                remote_live = hc_json("run", "--on", "remote1", "--bg", "--name", "remote-live", "bash")
+                remote_put = hc_json("put", remote_live["address"], str(upload))
+                self.assertEqual(remote_put["bytes"], len(payload))
+                self.assertEqual(pathlib.Path(remote_put["path"]).read_bytes(), payload)
                 removed = hc_json("machine", "rm", "remote1")
                 self.assertEqual(removed["removed"], True)
 
@@ -358,12 +374,12 @@ class SmokeTest(unittest.TestCase):
                 mouse_out = framed.until_text(mouse["channel"], b"mouse:")
                 self.assertIn(b"mouse:1b5b3c303b31323b374d1b5b3c303b31323b376d", mouse_out)
 
-                clipboard_command = b"printf '\\033]52;c;aGVsbG8=\\007'; echo clipboard-write-ok\n"
+                clipboard_command = b"printf '\\033]52;c;aGVsbG8=\\007'; echo clipboard-write-\"\"ok\n"
                 framed.send(channel, 0, clipboard_command)
                 clipboard = framed.until_text(channel, b"clipboard-write-ok")
                 self.assertIn(b"\x1b]52;c;aGVsbG8=\x07", clipboard)
 
-                kitty_command = b"printf '\\033_Ga=T,f=32,i=7,s=1,v=1,c=1,r=1,q=2;/wAA/w==\\033\\\\'; echo image-live-ok\n"
+                kitty_command = b"printf '\\033_Ga=T,f=32,i=7,s=1,v=1,c=1,r=1,q=2;/wAA/w==\\033\\\\'; echo image-live-\"\"ok\n"
                 framed.send(channel, 0, kitty_command)
                 live = framed.until_text(channel, b"image-live-ok")
                 self.assertIn(b"\x1b_Ga=T,f=32,i=7,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\", live)

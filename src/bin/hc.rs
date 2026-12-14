@@ -6,6 +6,7 @@
 //! Rex owns the terminals.
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use clap::{Args, Parser, Subcommand};
 use herdr_rex_bridge::{daemon, hc_paths, ipc, rex::transport::Endpoint};
 use serde_json::{Map, Value, json};
@@ -823,7 +824,23 @@ fn run_command(cli: &Cli) -> Result<i32> {
         }
         Cmd::Exec { .. } => return Err(unsupported("machine.exec")),
         Cmd::File { .. } => return Err(unsupported("file operations")),
-        Cmd::Put { .. } => return Err(unsupported("terminal.put")),
+        Cmd::Put { terminal, file } => {
+            let bytes =
+                std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+            let result = rpc.call(
+                "terminal.put",
+                json!({
+                    "terminal": terminal,
+                    "name": file.to_string_lossy(),
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                }),
+            )?;
+            print_result(
+                &result,
+                result["path"].as_str().unwrap_or_default().to_owned(),
+                json_out,
+            );
+        }
     }
     Ok(0)
 }
