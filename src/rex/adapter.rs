@@ -2441,13 +2441,20 @@ impl Inner {
             return;
         }
         if self.endpoint.origin.starts_with("ssh://") {
-            if let Err(error) = super::transport::remove_ssh_tree(
-                &self.endpoint.origin,
-                &self.put_namespace(),
-                terminal,
-            ) {
-                tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
-            }
+            // A stalled remote shell must not hold terminal removal or the Rex
+            // event pump hostage. Cleanup remains best effort in the background.
+            let origin = self.endpoint.origin.clone();
+            let namespace = self.put_namespace();
+            let terminal = terminal.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("hc-put-cleanup".into())
+                .spawn(move || {
+                    if let Err(error) =
+                        super::transport::remove_ssh_tree(&origin, &namespace, &terminal)
+                    {
+                        tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
+                    }
+                });
         } else if self.endpoint.is_local() {
             let dir = self.files_root().join(terminal);
             if let Err(error) = std::fs::remove_dir_all(&dir)
