@@ -118,7 +118,10 @@ fn connect_when_rex_is_up(
         }
         return match adapter::connect_to(endpoint.clone(), state.clone()) {
             Ok(core) => Ok(core),
-            Err(error) if waitable_connect_error(&error) && !missing_ssh(&error) => {
+            Err(error)
+                if (endpoint.origin.starts_with("ssh://") || waitable_connect_error(&error))
+                    && !missing_ssh(&error) =>
+            {
                 if !reported {
                     eprintln!(
                         "herdr-rex-bridge: waiting for Rex at {} (not starting it)",
