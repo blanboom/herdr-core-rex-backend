@@ -37,6 +37,25 @@ fn random_hex() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Replaces a small state file atomically on the filesystems this bridge supports.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let tmp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        random_hex()
+    ));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn host_name() -> String {
     let name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -1920,7 +1939,7 @@ impl Inner {
             mod_panes: s.mod_panes.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
-            let _ = std::fs::write(&self.saved, bytes);
+            let _ = write_atomic(&self.saved, &bytes);
         }
     }
 
