@@ -3035,3 +3035,41 @@ impl Link for RexLink {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_match_spans_poll_fragments() {
+        let (found, tail) = output_match("", "abc", "cdef");
+        assert!(!found);
+        let (found, _) = output_match(&tail, "def", "cdef");
+        assert!(found);
+    }
+
+    #[test]
+    fn event_filter_hears_departing_matches() {
+        let filter = EventFilter {
+            labels: BTreeMap::from([("test.event".into(), "mine".into())]),
+            ..EventFilter::default()
+        };
+        let event = json!({
+            "type": "labels",
+            "terminal": "t1",
+            "_record": { "address": "t1", "labels": {} },
+            "_was": { "address": "t1", "labels": { "test.event": "mine" } },
+        });
+        assert!(filter.matches_event(&event));
+    }
+
+    #[test]
+    fn event_filter_matches_named_documents() {
+        let filter = EventFilter {
+            docs: vec!["herdr-*".into()],
+            ..EventFilter::default()
+        };
+        let event = json!({ "type": "doc", "data": { "name": "herdr-app" } });
+        assert!(filter.matches_event(&event));
+    }
+}
