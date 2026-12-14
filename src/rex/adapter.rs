@@ -3085,8 +3085,14 @@ impl Link for RexLink {
     fn subscribe(&self, params: &Value) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
         let canonical = |address: &str| -> Result<String> {
             let (server, local) = self.route(address)?;
-            let record = server.record(local)?;
-            Ok(record["address"].as_str().unwrap_or(address).to_owned())
+            match server.record(local) {
+                Ok(record) => Ok(record["address"].as_str().unwrap_or(address).to_owned()),
+                // Stock hc accepts an already machine-qualified terminal without
+                // requiring it to exist locally: child events can name a parent
+                // on another machine, and only the qualified spelling can match them.
+                Err(_) if address.contains('/') => Ok(address.to_owned()),
+                Err(error) => Err(error),
+            }
         };
         let filter = EventFilter {
             terminal: params["terminal"]
