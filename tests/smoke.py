@@ -159,6 +159,7 @@ class SmokeTest(unittest.TestCase):
 
                 framed = Framed([str(HC), "connect"], env)
                 self.assertEqual(framed.hello["backend"], "rex")
+                self.assertEqual(framed.hello["core"], status["core"])
                 self.assertEqual(framed.hello["generation"], 1)
                 self.assertEqual(framed.hello["framed"], True)
                 self.assertIn("id", framed.hello["core"])

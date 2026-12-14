@@ -99,7 +99,6 @@ pub fn connect_core(
     autostart_rex(&endpoint)?;
     let core = adapter::connect_to(endpoint, dir.join(format!("{key:016x}.json")))?;
     let mut hello = core.hello.clone();
-    hello["core"] = serde_json::json!({"id":format!("rex-{key:016x}"),"name":"Rex"});
     hello["bridge_version"] = env!("CARGO_PKG_VERSION").into();
     Ok((core, hello, format!("{key:016x}")))
 }
