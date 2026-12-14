@@ -65,16 +65,45 @@ mod unix {
         UnixStream::connect(path).map(Stream)
     }
 
-    fn listener(inner: UnixListener, path: &Path) -> io::Result<Listener> {
-        // The socket is terminal control: never inherit a permissive umask.
-        // chmod without following a symlink: a shared directory could replace
-        // the socket path before a plain chmod, retargeting it at a victim file.
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL"))?;
+    #[cfg(target_os = "linux")]
+    fn chmod_socket(path: &std::ffi::CStr) -> io::Result<()> {
+        // Old glibc rejects AT_SYMLINK_NOFOLLOW even for a real socket. Pin the
+        // inode with O_PATH|O_NOFOLLOW instead, prove it is a socket, then chmod
+        // through /proc: the pinned descriptor makes path substitution irrelevant.
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let result = (|| {
+                let mut stat: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut stat) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "socket path was replaced before its permissions were set",
+                    ));
+                }
+                let proc = std::ffi::CString::new(format!("/proc/self/fd/{fd}"))
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad fd path"))?;
+                if libc::chmod(proc.as_ptr(), 0o600) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })();
+            libc::close(fd);
+            result
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn chmod_socket(path: &std::ffi::CStr) -> io::Result<()> {
         if unsafe {
             libc::fchmodat(
                 libc::AT_FDCWD,
-                c_path.as_ptr(),
+                path.as_ptr(),
                 0o600,
                 libc::AT_SYMLINK_NOFOLLOW,
             )
@@ -82,6 +111,16 @@ mod unix {
         {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    }
+
+    fn listener(inner: UnixListener, path: &Path) -> io::Result<Listener> {
+        // The socket is terminal control: never inherit a permissive umask.
+        // chmod without following a symlink: a shared directory could replace
+        // the socket path before a plain chmod, retargeting it at a victim file.
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL"))?;
+        chmod_socket(&c_path)?;
         Ok(Listener {
             inner,
             path: path.to_path_buf(),
