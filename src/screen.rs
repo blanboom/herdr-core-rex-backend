@@ -714,19 +714,26 @@ impl KittyFilter {
                         }
                         return true;
                     }
-                    if !*discard {
-                        out.push(0x1b);
-                    }
                     if b == 0x18 || b == 0x1a {
                         return true;
                     }
+                    if !*discard {
+                        out.extend(b"\x1b\\");
+                        *discard = true;
+                    }
+                    return false;
                 }
                 if b == 0x1b {
                     *esc = true;
                 } else if b == 0x18 || b == 0x1a {
                     return true;
+                } else if base64_byte(b) {
+                    if !*discard {
+                        out.push(b);
+                    }
                 } else if !*discard {
-                    out.push(b);
+                    out.extend(b"\x1b\\");
+                    *discard = true;
                 }
                 false
             }
@@ -734,15 +741,56 @@ impl KittyFilter {
     }
 }
 
+fn kitty_value(part: &[u8], key: u8) -> Option<u32> {
+    if part.len() < 3 || part[0] != key || part[1] != b'=' {
+        return None;
+    }
+    let value = &part[2..];
+    if value.len() == 1 && value[0].is_ascii_alphabetic() {
+        return Some(u32::from(value[0]));
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+fn base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='
+}
+
 /// Quiet the viewer's answer and allow only direct pixel data. Returns whether
 /// the rewritten header was emitted.
 fn write_kitty_header(header: &[u8], payload: bool, out: &mut Vec<u8>) -> bool {
     let mut rewritten = Vec::with_capacity(header.len() + 5);
     let mut quiet = false;
-    for (i, part) in header.split(|b| *b == b',').enumerate() {
-        if part.len() >= 2 && part[0] == b't' && part[1] == b'=' && &part[2..] != b"d" {
-            return false;
+    let mut action = None;
+    let mut direct_medium = true;
+    for part in header.split(|b| *b == b',') {
+        if let Some(value) = kitty_value(part, b'a') {
+            action = Some(value);
         }
+        if let Some(value) = kitty_value(part, b't') {
+            direct_medium = value == u32::from(b'd');
+        }
+    }
+    let action = action.unwrap_or(u32::from(b't'));
+    if ![
+        u32::from(b't'),
+        u32::from(b'T'),
+        u32::from(b'p'),
+        u32::from(b'd'),
+        u32::from(b'f'),
+        u32::from(b'a'),
+        u32::from(b'c'),
+    ]
+    .contains(&action)
+    {
+        return false;
+    }
+    if !direct_medium
+        && matches!(action, x if x == u32::from(b't') || x == u32::from(b'T') || x == u32::from(b'f'))
+    {
+        return false;
+    }
+    for (i, part) in header.split(|b| *b == b',').enumerate() {
         if i > 0 {
             rewritten.push(b',');
         }
@@ -1184,6 +1232,30 @@ mod tests {
         want.extend(b"\x1b\\after");
         let mut f = OutputFilter::default();
         assert_eq!(f.feed(&input), want);
+    }
+
+    #[test]
+    fn kitty_queries_and_invalid_payloads_never_reach_viewers() {
+        let mut f = OutputFilter::default();
+        assert_eq!(
+            f.feed(b"\x1b_Ga=q,i=1;AAD//w==\x1b\\kept"),
+            b"kept",
+            "graphics queries belong to Rex alone"
+        );
+
+        let mut f = OutputFilter::default();
+        let out = f.feed(b"\x1b_Ga=T,f=32,i=7,s=1,v=1;AA#D//w==\x1b\\kept");
+        assert_eq!(
+            out, b"\x1b_Ga=T,f=32,i=7,s=1,v=1,q=2;AA\x1b\\kept",
+            "invalid payload bytes close the emitted command instead of passing through"
+        );
+
+        let mut f = OutputFilter::default();
+        let out = f.feed(b"\x1b_Ga=T,f=32,i=7,s=1,v=1;AA\x1bxD//w==\x1b\\kept");
+        assert_eq!(
+            out, b"\x1b_Ga=T,f=32,i=7,s=1,v=1,q=2;AA\x1b\\kept",
+            "a non-terminating escape inside payload data is not forwarded"
+        );
     }
 
     #[test]
