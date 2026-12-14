@@ -710,10 +710,11 @@ fn run_command(cli: &Cli) -> Result<i32> {
                 "terminal.read",
                 json!({ "terminal": terminal, "lines": lines }),
             )?;
-            if json_out {
+            // Stock hc keeps read textual when piped; only an explicit --json asks for JSON.
+            if cli.json {
                 print_result(&result, String::new(), true);
             } else {
-                print!("{}", result["text"].as_str().unwrap_or_default());
+                println!("{}", result["text"].as_str().unwrap_or_default());
             }
         }
         Cmd::Events {

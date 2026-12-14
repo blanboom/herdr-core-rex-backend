@@ -105,7 +105,26 @@ impl Connection {
             return Ok(());
         }
         match method {
-            "hello" => self.reply(id, Ok(self.hello.clone())),
+            "hello" => {
+                if p["generation"]
+                    .as_u64()
+                    .is_some_and(|generation| generation != crate::hc::GENERATION)
+                {
+                    return self.reply(
+                        id,
+                        Err(anyhow::Error::new(RpcError(json!({
+                            "message": format!("protocol generation {} not supported", p["generation"]),
+                            "data": {
+                                "kind": "unsupported_generation",
+                                "hint": format!("this core speaks generation {}", crate::hc::GENERATION),
+                            },
+                        })))),
+                    );
+                }
+                let mut hello = self.hello.clone();
+                hello["framed"] = (p["framed"] == true).into();
+                self.reply(id, Ok(hello))
+            }
             "events.subscribe" => match self.core.link.subscribe() {
                 Ok((ch, rx, mut snapshot)) => {
                     let framed = self.framed;
@@ -146,10 +165,20 @@ impl Connection {
                     cols as u16,
                     rows as u16,
                     p["display"].clone(),
+                    p["observe"] == true,
                 ) {
                     Ok(a) => {
                         let gate = self.channel(a.channel);
-                        self.reply(id, Ok(json!({"channel":a.channel,"terminal":a.terminal})))?;
+                        self.reply(
+                            id,
+                            Ok(json!({
+                                "channel": a.channel,
+                                "terminal": a.terminal,
+                                "resize_notifications": false,
+                                "size_control": false,
+                                "automatic_input": true,
+                            })),
+                        )?;
                         self.stream(a.channel, a.stream, gate, true);
                         Ok(())
                     }
@@ -322,7 +351,10 @@ where
     // `hc connect`/apps negotiate with hello; short-lived `hc` commands send
     // their one plain JSON-RPC call immediately without one.
     let first_is_hello = req["method"] == "hello";
-    let framed = first_is_hello && req["params"]["framed"] == true;
+    let generation_ok = req["params"]["generation"]
+        .as_u64()
+        .is_none_or(|generation| generation == crate::hc::GENERATION);
+    let framed = first_is_hello && req["params"]["framed"] == true && generation_ok;
     let this = Arc::new(Connection {
         core,
         hello,

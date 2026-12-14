@@ -117,7 +117,7 @@ class SmokeTest(unittest.TestCase):
                     raise AssertionError(f"hc {args}: rc={result.returncode} {result.stdout.decode()} {result.stderr.decode()}")
                 return result
             def hc_json(*args):
-                result = hc(*args)
+                result = hc("--json", *args)
                 return json.loads(result.stdout)
             try:
                 status = hc_json("server", "status")
@@ -129,6 +129,10 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(ran["output"], "smoke-output")
                 self.assertEqual(ran["wait"]["exit_code"], 0)
 
+                env_run = hc_json("run", "--name", "env-ok", 'printf "%s|%s" "$HC_TERMINAL_ID" "$TERM"')
+                self.assertRegex(env_run["output"], r"^r[0-9]+\|xterm-256color$")
+                self.assertEqual(env_run["output"].split("|", 1)[0], env_run["address"])
+
                 failed = hc("run", "--name", "failed", "printf x; exit 7", check=False)
                 self.assertEqual(failed.returncode, 7)
                 self.assertEqual(json.loads(failed.stdout)["wait"]["exit_code"], 7)
@@ -137,18 +141,46 @@ class SmokeTest(unittest.TestCase):
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)
+                plain_read = hc("read", "interactive")
+                self.assertIn("smoke-typed", plain_read.stdout.decode())
+                self.assertNotIn(b'"complete"', plain_read.stdout)
+
+                unnamed_a = hc_json("run", "--bg")
+                unnamed_b = hc_json("run", "--bg")
+                self.assertNotEqual(unnamed_a["address"], unnamed_b["address"])
+                self.assertIsNone(unnamed_a["name"])
+                self.assertIsNone(unnamed_b["name"])
 
                 framed = Framed([str(HC), "connect"], env)
                 self.assertEqual(framed.hello["backend"], "rex")
                 self.assertEqual(framed.hello["generation"], 1)
+                self.assertEqual(framed.hello["framed"], True)
+                self.assertIn("id", framed.hello["core"])
+                self.assertIn("framed", framed.hello["features"])
+                self.assertIn("automatic_input", framed.hello["features"])
+                self.assertIn("hello", framed.hello["methods"])
                 self.assertIn("terminal.attach", framed.hello["methods"])
                 listed = framed.call("terminal.list")
                 self.assertTrue(any(t["name"] == "interactive" for t in listed["terminals"]))
                 attached = framed.call("terminal.attach", {"terminal": "interactive", "cols": 80, "rows": 24})
+                self.assertEqual(attached["automatic_input"], True)
+                self.assertEqual(attached["resize_notifications"], False)
+                self.assertEqual(attached["size_control"], False)
                 channel = attached["channel"]
                 framed.send(channel, 0, b"echo framed-input-ok\n")
                 output = framed.until_text(channel, b"framed-input-ok")
                 self.assertNotIn(b"GHOSTSNP", output)
+
+                observed = framed.call("terminal.attach", {
+                    "terminal": "interactive", "observe": True, "cols": 37, "rows": 11,
+                })
+                framed.until_text(observed["channel"], b"smoke-typed")
+                framed.send(observed["channel"], 0, b"echo observe-input-forbidden\n")
+                time.sleep(.5)
+                size = framed.call("terminal.get", {"terminal": "interactive"})
+                self.assertEqual((size["cols"], size["rows"]), (80, 24))
+                text = framed.call("terminal.read", {"terminal": "interactive"})["text"]
+                self.assertNotIn("observe-input-forbidden", text)
                 framed.close()
                 framed = None
 
@@ -157,6 +189,10 @@ class SmokeTest(unittest.TestCase):
                     stock_result = subprocess.run([stock, "ls"], env=env, capture_output=True, timeout=10)
                     self.assertEqual(stock_result.returncode, 0, stock_result.stderr.decode())
                     self.assertIn("terminals", json.loads(stock_result.stdout))
+                    stock_read = subprocess.run([stock, "read", "interactive"], env=env, capture_output=True, timeout=10)
+                    self.assertEqual(stock_read.returncode, 0, stock_read.stderr.decode())
+                    self.assertIn("smoke-typed", stock_read.stdout.decode())
+                    self.assertNotIn(b'"complete"', stock_read.stdout)
                 print("PASS: autostart, hc commands, stock-hc socket compatibility, framed attach and input")
             finally:
                 if framed:

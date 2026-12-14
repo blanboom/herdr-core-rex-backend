@@ -29,20 +29,78 @@ const PLACE_WAIT: Duration = Duration::from_secs(2);
 /// Steps one document write may take before it gives up.
 const MAX_STEPS: usize = 64;
 
+fn random_hex() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        return format!("{:x}", now_ms());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn host_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .unwrap_or_else(|| "rex".into());
+    let clean: String = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        "rex".into()
+    } else {
+        clean
+    }
+}
+
+/// The endpoint's permanent herdr-core identity, kept until its bridge state is wiped.
+fn core_identity(saved_at: &std::path::Path) -> Result<CoreIdentity> {
+    let mut saved: Saved = std::fs::read(saved_at)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if let Some(core) = &saved.core {
+        return Ok(core.clone());
+    }
+    let core = CoreIdentity {
+        id: random_hex(),
+        name: host_name(),
+    };
+    saved.core = Some(core.clone());
+    if let Some(parent) = saved_at.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(saved_at, serde_json::to_vec_pretty(&saved)?)?;
+    Ok(core)
+}
+
 /// Connects to `endpoint`, keeping Herdr's own ids for Rex's in `saved`.
 pub fn connect_to(endpoint: Endpoint, saved: std::path::PathBuf) -> Result<Arc<Core>> {
+    let identity = core_identity(&saved)?;
     let control = Control::connect(&endpoint, "Herdr")
         .with_context(|| format!("cannot reach the Rex server at {}", endpoint.origin))?;
     let version = control
         .call("server.version", json!({}), CALL)
         .unwrap_or(Value::Null);
-    let link = RexLink::start(control, endpoint, saved)?;
+    let link = RexLink::start(control, endpoint, saved, identity.clone())?;
     // Herdr checks a core's generation, version and methods: Rex serves all of them.
+    let mut methods = vec!["hello"];
+    methods.extend_from_slice(hc::USES);
     let hello = json!({
         "generation": hc::GENERATION,
         "version": hc::VERSION,
-        "methods": hc::USES,
-        "features": ["shell"],
+        "core": identity,
+        "framed": false,
+        "methods": methods,
+        "features": ["framed", "attach", "events", "status", "shell", "automatic_input"],
+        "keeps_running_after_logout": null,
+        "logout_linger_user": null,
         "backend": "rex",
         "rex": version,
     });
@@ -73,16 +131,41 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The bounded tail a foreground run returns, in stock hc's shape.
+fn output_tail(text: String, address: &str) -> String {
+    const RUN_OUTPUT: usize = 50_000;
+    if text.len() <= RUN_OUTPUT {
+        return text;
+    }
+    let mut from = text.len() - RUN_OUTPUT;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let from = text[from..].find('\n').map_or(from, |at| from + at + 1);
+    format!(
+        "[hc] earlier output cut: hc read {address} --lines 1000\n{}",
+        &text[from..]
+    )
+}
+
 /// A terminal `terminal.run` asked for, before Rex has a block for it.
 struct PendingRun {
     spec: Pending,
     labels: Map<String, Value>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct CoreIdentity {
+    id: String,
+    name: String,
+}
+
 /// What Herdr remembers about Rex between runs: its own ids for Rex's, and
 /// what Rex doesn't keep about a space.
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
+    #[serde(default)]
+    core: Option<CoreIdentity>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -108,6 +191,7 @@ struct State {
     doc: Value,
     version: u64,
     aliases: Aliases,
+    core: Option<CoreIdentity>,
     extras: BTreeMap<String, SpaceExtra>,
     mod_panes: Decorations,
     /// Terminal records as herdr-core shapes them: by block id, or by
@@ -129,6 +213,7 @@ struct State {
 struct Channel {
     session: String,
     block: String,
+    observe: bool,
     stop: Arc<AtomicBool>,
     /// Ends a read blocked in the stream's thread, once it has a connection.
     stopper: Arc<Mutex<Option<DataStop>>>,
@@ -187,6 +272,8 @@ pub struct RexLink {
     home: Arc<Inner>,
     hosts: Arc<Hosts>,
     hub: Arc<Mutex<Hub>>,
+    core: CoreIdentity,
+    started: Instant,
     next_channel: AtomicU32,
     /// The server behind each attached channel.
     routes: Mutex<HashMap<u32, Arc<Inner>>>,
@@ -197,6 +284,7 @@ impl RexLink {
         control: Arc<Control>,
         endpoint: Endpoint,
         saved: std::path::PathBuf,
+        core: CoreIdentity,
     ) -> Result<RexLink> {
         let hub = Arc::new(Mutex::new(Hub::default()));
         let home = Inner::open(control, endpoint, saved.clone(), hub.clone(), String::new())?;
@@ -219,6 +307,8 @@ impl RexLink {
             home,
             hosts,
             hub,
+            core,
+            started: Instant::now(),
             next_channel: AtomicU32::new(1),
             routes: Mutex::new(HashMap::new()),
         })
@@ -285,6 +375,7 @@ impl Inner {
             .max()
             .unwrap_or(0);
         let mut state = State {
+            core: saved.core,
             extras: saved.extras,
             mod_panes: saved.mod_panes,
             hub,
@@ -597,7 +688,8 @@ impl Inner {
                 continue;
             }
             let address = Self::address(s, block);
-            let record = Self::fresh_record(&address, &b["label"], Map::new(), &[], "");
+            // Rex's display label is not herdr-core's unique optional `name`.
+            let record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
             s.terminals.insert(block.to_owned(), record.clone());
             Self::emit_terminal(s, "created", &address, record);
         }
@@ -994,6 +1086,38 @@ impl Inner {
 
     // ---- terminals ---------------------------------------------------------
 
+    /// Environment herdr-core programs rely on, layered over Rex's shell defaults.
+    fn terminal_env(mut options: Value, address: &str) -> Value {
+        if !options["env"].is_object() {
+            options["env"] = json!({});
+        }
+        let cwd = options["cwd"]
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned);
+        if let Some(env) = options["env"].as_object_mut() {
+            for (key, value) in [
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor"),
+                ("TERM_PROGRAM", "ghostty"),
+            ] {
+                env.entry(key.to_owned()).or_insert_with(|| value.into());
+            }
+            env.insert("HC_TERMINAL_ID".into(), address.into());
+            if let Ok(paths) = crate::hc_paths::from_env() {
+                env.insert(
+                    "HC_TERMINAL_SOCKET".into(),
+                    paths.socket.display().to_string().into(),
+                );
+                env.insert("HC_SESSION".into(), paths.session.into());
+            }
+            if let Some(cwd) = cwd {
+                env.insert("PWD".into(), cwd.into());
+            }
+        }
+        options
+    }
+
     /// The block for an address, making a terminal `terminal.run` asked for
     /// if its document hasn't placed it in time.
     fn materialize(&self, address: &str) -> Result<(String, String)> {
@@ -1066,6 +1190,7 @@ impl Inner {
             .filter(|id| s.views.contains_key(id))
             .or_else(|| s.order.first().cloned());
         let spec = run.spec.clone();
+        let env_address = Self::qualified(&s, address);
         drop(s);
         let session = if let Some(session) = session {
             session
@@ -1080,8 +1205,9 @@ impl Inner {
             self.attach_session(&id);
             id
         };
+        let options = Self::terminal_env(spec.options, &env_address);
         let made = self
-            .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": spec.options, "label": spec.label }))
+            .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": options, "label": spec.label }))
             .map_err(|e| translate("session.new_block", &e))?;
         let block = made["block_id"]
             .as_str()
@@ -1125,14 +1251,25 @@ impl Inner {
             .collect();
         let cwd = p["cwd"].as_str().unwrap_or_default();
         let mut options = json!({ "cwd": cwd });
+        let mut effective_argv = argv.clone();
         if let Some(line) = p["line"].as_str().filter(|line| !line.is_empty()) {
-            options["command"] = if cfg!(windows) {
-                json!(["cmd.exe", "/d", "/s", "/c", line])
+            if !argv.is_empty() {
+                return Err(rpc("invalid_params", "give argv or line, not both"));
+            }
+            effective_argv = if cfg!(windows) {
+                vec![
+                    "cmd.exe".into(),
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    line.to_owned(),
+                ]
             } else {
-                json!(["/bin/sh", "-c", line])
+                vec!["/bin/sh".into(), "-c".into(), line.to_owned()]
             };
+            options["command"] = json!(effective_argv);
         } else if !argv.is_empty() {
-            options["command"] = json!(argv);
+            options["command"] = json!(effective_argv);
         }
         if let Some(env) = p["env"].as_object().filter(|env| !env.is_empty()) {
             options["env"] = Value::Object(env.clone());
@@ -1145,29 +1282,41 @@ impl Inner {
         // herdr-core terminals stay inspectable after their program exits;
         // Rex otherwise removes quick commands before hc can read them.
         options["exit"] = json!({ "on_completion": false });
-        let program_label = argv.first().map_or_else(
+        let program_label = effective_argv.first().map_or_else(
             || "shell".to_owned(),
             |a| a.rsplit('/').next().unwrap_or(a).to_owned(),
         );
-        let label = p["name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&program_label)
-            .to_owned();
+        if p["wait"] == true {
+            if !options["env"].is_object() {
+                options["env"] = json!({});
+            }
+            if let Some(env) = options["env"].as_object_mut() {
+                for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
+                    env.entry(pager.to_owned()).or_insert_with(|| "cat".into());
+                }
+            }
+        }
+        let explicit_name = p["name"].as_str().filter(|name| !name.is_empty());
+        let label = explicit_name.unwrap_or(&program_label).to_owned();
         let labels = p["labels"].as_object().cloned().unwrap_or_default();
         let mut s = self.lock();
-        if s.terminals
-            .values()
-            .any(|t| t["state"] == "live" && t["name"].as_str() == Some(label.as_str()))
+        if let Some(name) = explicit_name
+            && s.terminals
+                .values()
+                .any(|t| t["state"] == "live" && t["name"].as_str() == Some(name))
         {
             return Err(rpc(
-                "conflict",
-                format!("a live terminal is already named {label}"),
+                "name_taken",
+                format!("a live terminal is already named {name:?}"),
             ));
         }
         s.next_pending += 1;
         let address = format!("r{}", s.next_pending);
-        let record = Self::fresh_record(&address, &json!(label), labels.clone(), &argv, cwd);
+        let env_address = Self::qualified(&s, &address);
+        let options = Self::terminal_env(options, &env_address);
+        let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
+        let record =
+            Self::fresh_record(&address, &record_name, labels.clone(), &effective_argv, cwd);
         // Known by its address until a document or an attach makes its block.
         s.terminals.insert(address.clone(), record.clone());
         s.pending.insert(
@@ -1195,7 +1344,11 @@ impl Inner {
             let wait = self.wait_for(&address, None, None, timeout)?;
             let mut out = self.record(&address)?;
             out["wait"] = wait;
-            out["output"] = self.read(&json!({ "terminal": address }))?["text"].clone();
+            let output = self.read(&json!({ "terminal": address, "lines": 1000 }))?["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            out["output"] = output_tail(output, &address).into();
             return Ok(out);
         }
         Ok(record)
@@ -1280,16 +1433,28 @@ impl Inner {
             )
             .map_err(|e| translate("terminal.read", &e))?;
         let text = out["content"].as_str().unwrap_or_default();
-        let rows = self
-            .record(address)
-            .ok()
+        let record = self.record(address).ok();
+        let rows = record
+            .as_ref()
             .and_then(|r| r["rows"].as_u64())
             .unwrap_or(0);
-        let want =
-            usize::try_from(p["lines"].as_u64().unwrap_or(0) + rows.max(1)).unwrap_or(usize::MAX);
+        let mut wanted_lines = p["lines"].as_u64().unwrap_or(0);
+        if record.as_ref().is_some_and(|r| r["state"] == "finished") {
+            wanted_lines = wanted_lines.min(1000);
+        }
+        let want = usize::try_from(wanted_lines + rows.max(1)).unwrap_or(usize::MAX);
         let lines: Vec<&str> = text.lines().collect();
         let tail = lines[lines.len().saturating_sub(want)..].join("\n");
-        Ok(json!({ "text": tail, "complete": out.get("id").is_none(), "how": "history" }))
+        let complete = out["complete"]
+            .as_bool()
+            .or_else(|| out["truncated"].as_bool().map(|truncated| !truncated))
+            .unwrap_or(true);
+        let how = if wanted_lines == 0 {
+            "screen"
+        } else {
+            "history"
+        };
+        Ok(json!({ "text": tail, "complete": complete, "how": how }))
     }
 
     /// Remove a finished terminal from Herdr's registry. Rex owns live ones;
@@ -1397,7 +1562,7 @@ impl Inner {
         let text = p["text"].as_str().unwrap_or_default();
         let (status, turn, finished, _, _) = self.status_of(address);
         if finished {
-            return Err(rpc("conflict", format!("{address} has finished")));
+            return Err(rpc("finished", format!("{address} has finished")));
         }
         if let Some(only) = p["if"].as_str() {
             let matches = match only {
@@ -1405,12 +1570,19 @@ impl Inner {
                 _ => status.as_deref() != Some("working"),
             };
             if !matches {
-                return Ok(json!({ "status": status, "turn": turn, "started": null }));
+                return Err(rpc(
+                    "status_mismatch",
+                    format!(
+                        "{} is {}, not {only}",
+                        address,
+                        status.as_deref().unwrap_or("silent")
+                    ),
+                ));
             }
         }
         if matches!(status.as_deref(), Some("blocked" | "error")) && p["force"] != true {
             return Err(rpc(
-                "conflict",
+                "blocked",
                 format!(
                     "{address} is {}; use force to type anyway",
                     status.as_deref().unwrap_or("busy")
@@ -1715,6 +1887,7 @@ impl Inner {
 
     fn save(&self, s: &State) {
         let saved = Saved {
+            core: s.core.clone(),
             aliases: s
                 .aliases
                 .to_rex
@@ -1765,18 +1938,21 @@ impl Inner {
         address: &str,
         cols: u16,
         rows: u16,
+        observe: bool,
     ) -> Result<Attached> {
         let (session, block) = self.materialize(address)?;
-        let _ = self.call(
-            "session.own_block",
-            json!({ "session_id": session, "block_ids": [block], "mode": "request" }),
-        );
-        let _ = self.terminal(
-            &session,
-            &block,
-            "resize",
-            json!({ "columns": cols.max(1), "rows": rows.max(1) }),
-        );
+        if !observe {
+            let _ = self.call(
+                "session.own_block",
+                json!({ "session_id": session, "block_ids": [block], "mode": "request" }),
+            );
+            let _ = self.terminal(
+                &session,
+                &block,
+                "resize",
+                json!({ "columns": cols.max(1), "rows": rows.max(1) }),
+            );
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let stopper = Arc::new(Mutex::new(None));
         let (tx, rx) = async_channel::bounded(64);
@@ -1787,6 +1963,7 @@ impl Inner {
                 Channel {
                     session: session.clone(),
                     block: block.clone(),
+                    observe,
                     stop: stop.clone(),
                     stopper: stopper.clone(),
                 },
@@ -1825,7 +2002,25 @@ impl Inner {
                 Stream::Closed(json!({ "reason": "removed" }))
             }
         };
-        let mut conn = match DataConn::open(&self.control, &self.endpoint, session, block) {
+        // Rex permits one data connection to a block per control client, while
+        // herdr-core permits any number of viewers. Give every viewer its own
+        // lightweight control client, kept alive for its data stream's life.
+        let viewer = match Control::connect(&self.endpoint, "Herdr Viewer").and_then(|control| {
+            control.call(
+                "session.bootstrap",
+                json!({ "event_scope": "session", "preferred_session_id": session }),
+                CALL,
+            )?;
+            Ok(control)
+        }) {
+            Ok(control) => control,
+            Err(e) => {
+                tracing::warn!("rex: cannot attach stream client for {block}: {e:#}");
+                let _ = tx.try_send(ended(self));
+                return;
+            }
+        };
+        let mut conn = match DataConn::open(&viewer, &self.endpoint, session, block) {
             Ok(conn) => conn,
             Err(e) => {
                 tracing::warn!("rex: cannot stream {block}: {e:#}");
@@ -1891,11 +2086,11 @@ impl Inner {
         conn.close();
     }
 
-    fn channel(&self, channel: u32) -> Option<(String, String)> {
+    fn channel(&self, channel: u32) -> Option<(String, String, bool)> {
         self.lock()
             .channels
             .get(&channel)
-            .map(|c| (c.session.clone(), c.block.clone()))
+            .map(|c| (c.session.clone(), c.block.clone(), c.observe))
     }
 }
 
@@ -2336,11 +2531,11 @@ impl Link for RexLink {
                 params["new_name"].as_str().unwrap_or_default(),
             ),
             "server.status" => {
-                let version = self
+                let rex_version = self
                     .home
                     .call("server.version", json!({}))
                     .ok()
-                    .and_then(|v| v["rex_version"].as_str().map(|v| format!("rex {v}")));
+                    .and_then(|v| v["rex_version"].as_str().map(str::to_owned));
                 let terminals: Vec<Value> = self
                     .servers()
                     .iter()
@@ -2349,10 +2544,10 @@ impl Link for RexLink {
                 let live = terminals.iter().filter(|t| t["state"] == "live").count();
                 let finished = terminals.len().saturating_sub(live);
                 Ok(json!({
-                    "core": { "id": "rex", "name": "Rex" },
-                    "version": version,
+                    "core": self.core.clone(),
+                    "version": hc::VERSION,
                     "pid": std::process::id(),
-                    "uptime_ms": 0,
+                    "uptime_ms": self.started.elapsed().as_millis(),
                     "holder": null,
                     "holders": [],
                     "live": live,
@@ -2361,6 +2556,7 @@ impl Link for RexLink {
                     "keeps_running_after_logout": null,
                     "logout_linger_user": null,
                     "backend": "rex",
+                    "rex_version": rex_version,
                     "endpoint": self.home.endpoint.origin,
                 }))
             }
@@ -2395,10 +2591,17 @@ impl Link for RexLink {
         ))
     }
 
-    fn attach(&self, terminal: &str, cols: u16, rows: u16, _display: Value) -> Result<Attached> {
+    fn attach(
+        &self,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        _display: Value,
+        observe: bool,
+    ) -> Result<Attached> {
         let (server, local) = self.route(terminal)?;
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
-        let attached = server.attach(channel, local, cols, rows)?;
+        let attached = server.attach(channel, local, cols, rows, observe)?;
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2408,7 +2611,7 @@ impl Link for RexLink {
 
     fn input(&self, channel: u32, bytes: &[u8]) {
         if let Some(server) = self.channel(channel)
-            && let Some((session, block)) = server.channel(channel)
+            && let Some((session, block, false)) = server.channel(channel)
         {
             server.send(Input::Write {
                 session,
@@ -2425,7 +2628,7 @@ impl Link for RexLink {
 
     fn resize(&self, channel: u32, cols: u16, rows: u16) {
         if let Some(server) = self.channel(channel)
-            && let Some((session, block)) = server.channel(channel)
+            && let Some((session, block, false)) = server.channel(channel)
         {
             server.send(Input::Resize {
                 session,
@@ -2442,7 +2645,7 @@ impl Link for RexLink {
     fn focus(&self, channel: u32, focused: bool) {
         if focused
             && let Some(server) = self.channel(channel)
-            && let Some((session, block)) = server.channel(channel)
+            && let Some((session, block, false)) = server.channel(channel)
         {
             server.send(Input::Focus { session, block });
         }
