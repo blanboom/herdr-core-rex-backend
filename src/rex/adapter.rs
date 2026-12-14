@@ -206,6 +206,50 @@ fn output_match(tail: &str, fragment: &str, want: &str) -> (bool, String) {
     (found, next)
 }
 
+/// After `t` and a first digit 1-9, ids count in these 30: no vowels and no l.
+/// This is herdr-core's public terminal id encoding; remote cores parse it.
+const ID_SYMBOLS: &[u8; 30] = b"0123456789bcdfghjkmnpqrstvwxyz";
+
+fn terminal_address(n: u32) -> String {
+    let (mut rest, mut size, mut len) = (u64::from(n) - 1, 9u64, 0);
+    while rest >= size {
+        rest -= size;
+        size *= 30;
+        len += 1;
+    }
+    let mut tail = vec![0u8; len];
+    for b in tail.iter_mut().rev() {
+        *b = ID_SYMBOLS[(rest % 30) as usize];
+        rest /= 30;
+    }
+    format!("t{}{}", rest + 1, String::from_utf8(tail).expect("ascii"))
+}
+
+fn terminal_id_shaped(local: &str) -> bool {
+    let Some(rest) = local.strip_prefix('t') else {
+        return false;
+    };
+    rest.starts_with(|c: char| matches!(c, '1'..='9'))
+        && rest.bytes().all(|b| ID_SYMBOLS.contains(&b))
+}
+
+fn parse_terminal_id(local: &str) -> Option<u32> {
+    if !terminal_id_shaped(local) {
+        return None;
+    }
+    let mut symbols = local[1..]
+        .bytes()
+        .map(|b| ID_SYMBOLS.iter().position(|&s| s == b).unwrap() as u64);
+    let mut rest = symbols.next()? - 1;
+    let (mut before, mut size) = (0u64, 9u64);
+    for v in symbols {
+        rest = rest.checked_mul(30)?.checked_add(v)?;
+        before = before.checked_add(size)?;
+        size = size.checked_mul(30)?;
+    }
+    u32::try_from(before.checked_add(rest)? + 1).ok()
+}
+
 fn local_terminal(address: &str) -> &str {
     address.rsplit('/').next().unwrap_or(address)
 }
@@ -230,14 +274,11 @@ fn check_terminal_name(name: &str) -> Result<()> {
     let allowed =
         |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.');
     let starts = name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let id_shaped = name
-        .strip_prefix('r')
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
-    if !starts || name.len() > 32 || !name.chars().all(allowed) || id_shaped {
+    if !starts || name.len() > 32 || !name.chars().all(allowed) || terminal_id_shaped(name) {
         return Err(rpc(
             "invalid_params",
             format!(
-                "bad name {name:?}: use 1-32 of a-z 0-9 - _ . starting with a letter or digit, not shaped like an id (r7)"
+                "bad name {name:?}: use 1-32 of a-z 0-9 - _ . starting with a letter or digit, not shaped like an id (t7)"
             ),
         ));
     }
@@ -267,6 +308,9 @@ struct Saved {
     /// Stable terminal.run metadata Rex does not own: name, argv, cwd and user labels.
     #[serde(default)]
     terminal_meta: BTreeMap<String, Value>,
+    /// Next herdr-core terminal id; persisted so restart never reuses one.
+    #[serde(default)]
+    next_terminal: u32,
     #[serde(default)]
     extras: BTreeMap<String, SpaceExtra>,
     #[serde(default)]
@@ -381,7 +425,7 @@ struct State {
     /// The machine name Herdr knows this server by (a Rex host's label);
     /// empty for the home server. Addresses Herdr sees are `<prefix>/<address>`.
     prefix: String,
-    next_pending: u64,
+    next_pending: u32,
     channels: HashMap<u32, Channel>,
 }
 
@@ -543,12 +587,33 @@ impl Inner {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let next_pending = saved
+        let mut saved = saved;
+        let mut next_pending = saved.next_terminal.max(
+            saved
+                .aliases
+                .keys()
+                .filter_map(|id| parse_terminal_id(id))
+                .max()
+                .unwrap_or(0),
+        );
+        // Development builds briefly used r<number>. Migrate those block aliases:
+        // remote stock cores only recognize herdr-core's t<number> encoding.
+        let legacy: Vec<(String, String)> = saved
             .aliases
-            .keys()
-            .filter_map(|id| id.strip_prefix('r')?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
+            .iter()
+            .filter(|(herdr, rex)| rex.starts_with("block:") && parse_terminal_id(herdr).is_none())
+            .map(|(herdr, rex)| (herdr.clone(), rex.clone()))
+            .collect();
+        for (old, rex) in legacy {
+            next_pending += 1;
+            let new = terminal_address(next_pending);
+            saved.aliases.remove(&old);
+            saved.aliases.insert(new.clone(), rex);
+            if let Some(meta) = saved.terminal_meta.remove(&old) {
+                saved.terminal_meta.insert(new, meta);
+            }
+        }
+        saved.next_terminal = next_pending;
         let mut state = State {
             core: saved.core,
             terminal_meta: saved.terminal_meta,
@@ -707,6 +772,7 @@ impl Inner {
             Self::sync_blocks(&mut s, &session, &listed);
         }
         Self::retab(&mut s);
+        self.save(&s);
         Self::changed(&mut s);
         drop(s);
         self.placed.notify_all();
@@ -892,7 +958,12 @@ impl Inner {
             if s.terminals.contains_key(block) {
                 continue;
             }
-            let address = Self::address(s, block);
+            let address = s.aliases.to_herdr.get(block).cloned().unwrap_or_else(|| {
+                s.next_pending += 1;
+                let address = terminal_address(s.next_pending);
+                s.aliases.bind(&address, block);
+                address
+            });
             // Rex's display label is not herdr-core's unique optional `name`;
             // the bridge's saved metadata is.
             let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
@@ -1159,6 +1230,7 @@ impl Inner {
                         let mut s = self.lock();
                         Self::sync_blocks(&mut s, session, &listed);
                         Self::retab(&mut s);
+                        self.save(&s);
                     }
                     self.placed.notify_all();
                     if let Some(block) = p["block_id"].as_str() {
@@ -1527,7 +1599,7 @@ impl Inner {
             ));
         }
         s.next_pending += 1;
-        let address = format!("r{}", s.next_pending);
+        let address = terminal_address(s.next_pending);
         let env_address = Self::qualified(&s, &address);
         let options = Self::terminal_env(options, &env_address);
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
@@ -2157,6 +2229,7 @@ impl Inner {
                     "argv": record["argv"],
                     "cwd": record["cwd"],
                     "created_ms": record["created_ms"],
+                    "parent": record["parent"],
                 }),
             ))
         }));
@@ -2169,6 +2242,7 @@ impl Inner {
                 .map(|(h, r)| (h.clone(), r.clone()))
                 .collect(),
             terminal_meta,
+            next_terminal: s.next_pending,
             extras: s.extras.clone(),
             mod_panes: s.mod_panes.clone(),
         };
@@ -3039,6 +3113,21 @@ impl Link for RexLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_ids_use_the_stock_encoding() {
+        for (n, address) in [
+            (1, "t1"),
+            (9, "t9"),
+            (10, "t10"),
+            (20, "t1b"),
+            (280, "t100"),
+        ] {
+            assert_eq!(terminal_address(n), address);
+            assert_eq!(parse_terminal_id(address), Some(n));
+        }
+        assert!(terminal_id_shaped("t9zzzzzzzzzz"));
+    }
 
     #[test]
     fn output_match_spans_poll_fragments() {

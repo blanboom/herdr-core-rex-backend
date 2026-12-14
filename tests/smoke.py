@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Isolated end-to-end smoke test for the Rex-backed hc endpoint."""
-import json, os, pathlib, selectors, shutil, signal, struct, subprocess, tempfile, time, unittest
+import json, os, pathlib, selectors, shlex, shutil, signal, struct, subprocess, tempfile, time, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HC = pathlib.Path(os.environ.get("HC_BIN", ROOT / "target/debug/hc"))
+BRIDGE = ROOT / "target/debug/herdr-rex-bridge"
 
 
 def eventually(fn, timeout=15):
@@ -142,15 +143,17 @@ class SmokeTest(unittest.TestCase):
                     env=env, capture_output=True, timeout=10)
                 self.assertEqual(native_out.returncode, 0, native_out.stderr.decode())
                 native_block = json.loads(native_out.stdout)["initial_windows"][0]["block_ids"][0]
-                native_listed = eventually(lambda: next((t for t in hc_json("ls")["terminals"] if t["address"] == native_block), None))
+                native_listed = eventually(lambda: next((t for t in hc_json("ls")["terminals"] if t["name"] is None), None))
                 self.assertEqual(native_listed["state"], "live")
+                self.assertRegex(native_listed["address"], r"^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$")
+                native_address = native_listed["address"]
 
                 ran = hc_json("run", "--name", "echo-ok", "--", "echo", "smoke-output")
                 self.assertEqual(ran["output"], "smoke-output")
                 self.assertEqual(ran["wait"]["exit_code"], 0)
 
                 env_run = hc_json("run", "--name", "env-ok", 'printf "%s|%s" "$HC_TERMINAL_ID" "$TERM"')
-                self.assertRegex(env_run["output"], r"^r[0-9]+\|xterm-256color$")
+                self.assertRegex(env_run["output"], r"^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*\|xterm-256color$")
                 self.assertEqual(env_run["output"].split("|", 1)[0], env_run["address"])
 
                 failed = hc("run", "--name", "failed", "printf x; exit 7", check=False)
@@ -193,7 +196,7 @@ class SmokeTest(unittest.TestCase):
                 duplicate = hc("run", "--bg", "--name", "interactive", check=False)
                 self.assertNotEqual(duplicate.returncode, 0)
                 self.assertIn("name_taken", (duplicate.stdout + duplicate.stderr).decode())
-                invalid = hc("run", "--name", "r999", check=False)
+                invalid = hc("run", "--name", "t7", check=False)
                 self.assertNotEqual(invalid.returncode, 0)
                 self.assertIn("invalid_params", (invalid.stdout + invalid.stderr).decode())
 
@@ -228,7 +231,7 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("terminal.attach", framed.hello["methods"])
                 document = framed.call("doc.get")["value"]
                 self.assertTrue(any(
-                    pane.get("content", {}).get("terminal") == native_block
+                    pane.get("content", {}).get("terminal") == native_address
                     for space in document["spaces"]
                     for tab in space["tabs"]
                     for pane in tab["root"].get("children", [])
@@ -289,7 +292,36 @@ class SmokeTest(unittest.TestCase):
                     self.assertEqual(stock_read.returncode, 0, stock_read.stderr.decode())
                     self.assertIn("smoke-typed", stock_read.stdout.decode())
                     self.assertNotIn(b'"complete"', stock_read.stdout)
-                print("PASS: Rex waiting, hc commands, stock-hc socket compatibility, framed attach and input")
+
+                    stock_env = dict(env,
+                                     HC_SESSION=f"stock-{os.getpid()}",
+                                     XDG_STATE_HOME=str(root / "stock-state"),
+                                     XDG_CONFIG_HOME=str(root / "stock-config"),
+                                     HC_SOCKET=str(root / "stock.sock"))
+                    # Stock machine connections normally execute the remote `hc connect`.
+                    # Emulate that here while ignoring the shell line --via appends.
+                    wrapper = root / "stock-via-hc"
+                    wrapper.write_text(
+                        "#!/bin/sh\nexec env HC_SOCKET=" + shlex.quote(env["HC_SOCKET"]) +
+                        " HC_SESSION=" + shlex.quote(env["HC_SESSION"]) +
+                        " " + shlex.quote(str(HC)) + " connect\n")
+                    wrapper.chmod(0o700)
+                    via = shlex.quote(str(wrapper))
+                    added = subprocess.run(
+                        [stock, "--json", "machine", "add", "--via", via, "--name", "rextest"],
+                        env=stock_env, capture_output=True, timeout=20)
+                    self.assertEqual(added.returncode, 0, added.stderr.decode())
+                    listed = subprocess.run([stock, "--json", "ls"], env=stock_env, capture_output=True, timeout=15)
+                    self.assertEqual(listed.returncode, 0, listed.stderr.decode())
+                    world = json.loads(listed.stdout)
+                    self.assertTrue(any(t["address"].startswith("rextest/t") for t in world["terminals"]), world)
+                    remote_read = subprocess.run(
+                        [stock, "read", "rextest/" + env_run["address"]], env=stock_env, capture_output=True, timeout=15)
+                    self.assertEqual(remote_read.returncode, 0, remote_read.stderr.decode())
+                    self.assertIn("xterm-256color", remote_read.stdout.decode())
+                    subprocess.run([stock, "server", "stop"], env=stock_env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                print("PASS: Rex waiting, hc commands, stock-hc compatibility, stock machine mirroring, framed attach and input")
             finally:
                 if framed:
                     framed.close()

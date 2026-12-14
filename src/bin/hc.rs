@@ -490,7 +490,7 @@ fn ensure_terminal(terminal: &str) -> Result<&str> {
     if terminal.is_empty() {
         Err(error_json(
             "usage",
-            "choose a terminal (for example r1 or its name)",
+            "choose a terminal (for example t1 or its name)",
         ))
     } else {
         Ok(terminal)
