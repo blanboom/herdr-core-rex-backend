@@ -1512,13 +1512,7 @@ impl Inner {
     fn materialize_after(&self, address: &str, grace: Duration) -> Result<(String, String)> {
         let deadline = Instant::now() + grace;
         let mut s = self.lock();
-        let canonical = s
-            .terminals
-            .iter()
-            .find_map(|(key, record)| {
-                (record["name"].as_str() == Some(address)).then(|| key.clone())
-            })
-            .unwrap_or_else(|| address.to_owned());
+        let canonical = Self::terminal_key(&s, address).unwrap_or_else(|| address.to_owned());
         let address = canonical.as_str();
         loop {
             if let Some(block) = Self::block_of(&s, address) {
@@ -3091,14 +3085,16 @@ impl Link for RexLink {
     }
 
     fn subscribe(&self, params: &Value) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
-        let canonical = |address: &str| -> Result<String> {
+        let canonical = |address: &str, unresolved_machine_parent: bool| -> Result<String> {
             let (server, local) = self.route(address)?;
             match server.record(local) {
                 Ok(record) => Ok(record["address"].as_str().unwrap_or(address).to_owned()),
-                // Stock hc accepts an already machine-qualified terminal without
-                // requiring it to exist locally: child events can name a parent
-                // on another machine, and only the qualified spelling can match them.
-                Err(_) if address.contains('/') => Ok(address.to_owned()),
+                // Child events can name a parent on another machine. That parent
+                // need not exist here, so children_of keeps the qualified spelling;
+                // a terminal filter itself must resolve now or it would never match.
+                Err(_) if unresolved_machine_parent && address.contains('/') => {
+                    Ok(address.to_owned())
+                }
                 Err(error) => Err(error),
             }
         };
@@ -3106,12 +3102,12 @@ impl Link for RexLink {
             terminal: params["terminal"]
                 .as_str()
                 .filter(|terminal| !terminal.is_empty())
-                .map(canonical)
+                .map(|address| canonical(address, false))
                 .transpose()?,
             children_of: params["children_of"]
                 .as_str()
                 .filter(|terminal| !terminal.is_empty())
-                .map(canonical)
+                .map(|address| canonical(address, true))
                 .transpose()?,
             labels: params["labels"]
                 .as_object()
