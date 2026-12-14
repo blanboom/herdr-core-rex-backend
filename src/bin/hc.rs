@@ -504,6 +504,15 @@ fn run_command(cli: &Cli) -> Result<i32> {
         daemon::serve(endpoint, None, None)?;
         return Ok(0);
     }
+    if let Cmd::Connect {
+        session: Some(session),
+    } = cmd
+    {
+        // Apply this before the first endpoint probe: connect() otherwise starts
+        // or validates the unrelated default session.
+        // SAFETY: this process has not started worker threads yet.
+        unsafe { std::env::set_var("HC_SESSION", session) };
+    }
 
     let json_out = cli.json || !std::io::stdout().is_terminal();
     let mut rpc = connect()?;
@@ -760,11 +769,7 @@ fn run_command(cli: &Cli) -> Result<i32> {
                 true,
             );
         }
-        Cmd::Connect { session } => {
-            if let Some(session) = session {
-                // SAFETY: this process has not started worker threads yet.
-                unsafe { std::env::set_var("HC_SESSION", session) };
-            }
+        Cmd::Connect { .. } => {
             connect_copy()?;
         }
         Cmd::Attach {
