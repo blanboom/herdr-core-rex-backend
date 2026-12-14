@@ -1549,6 +1549,7 @@ impl Inner {
                 return Ok((session, block));
             }
             if !s.pending.contains_key(address) {
+                s.cancelling.remove(address);
                 return Err(rpc("not_found", format!("no terminal {address}")));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1877,6 +1878,7 @@ impl Inner {
 
     fn spawn_failed(&self, address: &str) {
         let mut s = self.lock();
+        s.cancelling.remove(address);
         if s.pending.remove(address).is_none() {
             return;
         }
