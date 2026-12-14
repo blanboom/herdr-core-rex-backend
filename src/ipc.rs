@@ -13,6 +13,7 @@ pub use windows::{Listener, Stream, bind, connect, owner_sid, remove_endpoint};
 mod unix {
     use std::fs;
     use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
 
@@ -65,9 +66,22 @@ mod unix {
     }
 
     fn listener(inner: UnixListener, path: &Path) -> io::Result<Listener> {
-        use std::os::unix::fs::PermissionsExt;
         // The socket is terminal control: never inherit a permissive umask.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        // chmod without following a symlink: a shared directory could replace
+        // the socket path before a plain chmod, retargeting it at a victim file.
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL"))?;
+        if unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                0o600,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         Ok(Listener {
             inner,
             path: path.to_path_buf(),
