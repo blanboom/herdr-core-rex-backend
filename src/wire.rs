@@ -1,7 +1,7 @@
 //! Generation-1 hc protocol over stdin/stdout, suitable for hc machine --via.
 use crate::{
     hc::{Core, RpcError, Stream},
-    screen::{OutputFilter, snapshot_vt},
+    screen::{OutputFilter, snapshot_vt_history},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -148,7 +148,7 @@ impl Connection {
                     if framed {
                         let gate = self.channel(ch);
                         self.reply(id, Ok(snapshot))?;
-                        self.stream(ch, rx, gate, false);
+                        self.stream(ch, rx, gate, false, usize::MAX);
                     } else {
                         // Registering the channel lets connection shutdown drop this
                         // subscription even while it has no output to wake its writer.
@@ -182,6 +182,8 @@ impl Connection {
                 ) else {
                     return self.reply(id, Err(anyhow::anyhow!("invalid terminal size")));
                 };
+                let history =
+                    usize::try_from(p["history"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
                 match self.core.link.attach(
                     p["terminal"].as_str().unwrap_or_default(),
                     cols,
@@ -201,7 +203,7 @@ impl Connection {
                                 "automatic_input": true,
                             })),
                         )?;
-                        self.stream(a.channel, a.stream, gate, true);
+                        self.stream(a.channel, a.stream, gate, true, history);
                         Ok(())
                     }
                     Err(e) => self.reply(id, Err(e)),
@@ -239,14 +241,21 @@ impl Connection {
         rx: async_channel::Receiver<Stream>,
         gate: Arc<Gate>,
         terminal: bool,
+        history: usize,
     ) {
         let this = self.clone();
         std::thread::spawn(move || {
             let mut filter = OutputFilter::default();
+            let mut first_paint = terminal;
             let run = || -> Result<()> {
                 while let Ok(item) = rx.recv_blocking() {
+                    let mut initial_paint = false;
                     let bytes = match item {
-                        Stream::Snapshot(b) => filter.feed(&snapshot_vt(&b)?),
+                        Stream::Snapshot(b) => {
+                            initial_paint = first_paint;
+                            first_paint = false;
+                            filter.feed(&snapshot_vt_history(&b, history)?)
+                        }
                         Stream::Data(b) => {
                             if terminal {
                                 filter.feed(&b)
@@ -263,8 +272,13 @@ impl Connection {
                             return Ok(());
                         }
                     };
+                    // An attach's initial repaint is one atomic state transfer.
+                    // Some otherwise valid viewers don't implement CREDIT; making
+                    // them wait here would leave exactly the newest bottom rows
+                    // invisible on large-scrollback terminals. Live output still
+                    // uses the normal credit window.
                     for chunk in bytes.chunks(16384) {
-                        if !gate.take(chunk.len()) {
+                        if !initial_paint && !gate.take(chunk.len()) {
                             return Ok(());
                         }
                         this.frame(ch, DATA, chunk)?;

@@ -148,6 +148,15 @@ fn allocated(call: impl FnOnce(*mut *mut u8, *mut usize) -> GhosttyResult) -> Re
     Ok(bytes)
 }
 fn format(term: GhosttyTerminal, emit: GhosttyFormatterFormat, extras: bool) -> Result<Vec<u8>> {
+    format_selected(term, emit, extras, None)
+}
+
+fn format_selected(
+    term: GhosttyTerminal,
+    emit: GhosttyFormatterFormat,
+    extras: bool,
+    selection: Option<&GhosttySelection>,
+) -> Result<Vec<u8>> {
     let mut f = ptr::null_mut();
     check(
         unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut f, term) },
@@ -164,6 +173,19 @@ fn format(term: GhosttyTerminal, emit: GhosttyFormatterFormat, extras: bool) -> 
         },
         "set formatter output",
     )?;
+    // VT repaints must keep their trailing blank rows: omitting them scrolls
+    // the replay too little and moves the preceding screen upward.
+    let trim = emit == GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    check(
+        unsafe {
+            ghostty_formatter_set(
+                f,
+                GHOSTTY_FORMATTER_OPT_TRIM,
+                &trim as *const _ as *const c_void,
+            )
+        },
+        "set formatter trimming",
+    )?;
     let extras_value = if extras {
         GHOSTTY_FORMATTER_EXTRAS_ALL
     } else {
@@ -179,6 +201,18 @@ fn format(term: GhosttyTerminal, emit: GhosttyFormatterFormat, extras: bool) -> 
         },
         "set formatter extras",
     )?;
+    if let Some(selection) = selection {
+        check(
+            unsafe {
+                ghostty_formatter_set(
+                    f,
+                    GHOSTTY_FORMATTER_OPT_SELECTION,
+                    selection as *const _ as *const c_void,
+                )
+            },
+            "set formatter selection",
+        )?;
+    }
     let out = allocated(|p, n| unsafe { ghostty_formatter_format_alloc(f, ptr::null(), p, n) });
     unsafe { ghostty_formatter_free(f) };
     out
@@ -200,6 +234,84 @@ fn without_screen_switches(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn grid_ref(term: GhosttyTerminal, tag: GhosttyPointTag, x: u16, y: u32) -> Option<GhosttyGridRef> {
+    let point = GhosttyPoint {
+        tag,
+        value: GhosttyPointValue {
+            coordinate: GhosttyPointCoordinate { x, y },
+        },
+    };
+    let mut out = GhosttyGridRef::default();
+    (unsafe { ghostty_terminal_grid_ref(term, point, &mut out) } == GHOSTTY_SUCCESS).then_some(out)
+}
+
+fn selection(
+    term: GhosttyTerminal,
+    tag: GhosttyPointTag,
+    start: (u16, u32),
+    end: (u16, u32),
+) -> Option<GhosttySelection> {
+    Some(GhosttySelection {
+        start: grid_ref(term, tag, start.0, start.1)?,
+        end: grid_ref(term, tag, end.0, end.1)?,
+        rectangle: false,
+    })
+}
+
+/// The stock attach repaint: up to `history` scrollback rows, then exactly
+/// the active viewport. Keeping this as two paints is deliberate; it matches
+/// herdr-core's non-reflow repaint rather than dumping the whole scrollback.
+fn paint_screen_vt(term: GhosttyTerminal, history: usize) -> Result<Vec<u8>> {
+    let cols = terminal_data::<u16>(term, GHOSTTY_TERMINAL_DATA_COLS)
+        .unwrap_or(80)
+        .max(1);
+    let rows = terminal_data::<u16>(term, GHOSTTY_TERMINAL_DATA_ROWS)
+        .unwrap_or(24)
+        .max(1);
+    let active = terminal_data::<GhosttyTerminalScreen>(term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
+        .unwrap_or(GHOSTTY_TERMINAL_SCREEN_PRIMARY);
+    let available =
+        terminal_data::<usize>(term, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS).unwrap_or(0);
+    let mut out = Vec::new();
+    if available > 0 && active == GHOSTTY_TERMINAL_SCREEN_PRIMARY {
+        let available = u32::try_from(available).unwrap_or(u32::MAX);
+        let history = u32::try_from(history).unwrap_or(u32::MAX);
+        let from = available.saturating_sub(history);
+        if from < available
+            && let Some(sel) = selection(
+                term,
+                GHOSTTY_POINT_TAG_HISTORY,
+                (0, from),
+                (cols - 1, available - 1),
+            )
+        {
+            out.extend(without_screen_switches(&format_selected(
+                term,
+                GHOSTTY_FORMATTER_FORMAT_VT,
+                false,
+                Some(&sel),
+            )?));
+            out.extend(b"\x1b[0m\r");
+            out.extend(std::iter::repeat_n(b'\n', usize::from(rows)));
+            out.extend(b"\x1b[H\x1b[2J");
+        }
+    }
+    if let Some(sel) = selection(
+        term,
+        GHOSTTY_POINT_TAG_ACTIVE,
+        (0, 0),
+        (cols - 1, u32::from(rows - 1)),
+    ) {
+        out.extend(without_screen_switches(&format_selected(
+            term,
+            GHOSTTY_FORMATTER_FORMAT_VT,
+            true,
+            Some(&sel),
+        )?));
+    }
+    Ok(out)
 }
 fn placement_data<T: Default>(
     it: GhosttyKittyGraphicsPlacementIterator,
@@ -535,6 +647,10 @@ fn kitty_replay_vt(term: GhosttyTerminal) -> Vec<u8> {
 }
 
 pub fn snapshot_vt(bytes: &[u8]) -> Result<Vec<u8>> {
+    snapshot_vt_history(bytes, usize::MAX)
+}
+
+pub fn snapshot_vt_history(bytes: &[u8], history: usize) -> Result<Vec<u8>> {
     let records = known_snapshot_records(bytes)?;
     let mut decoder = ptr::null_mut();
     check(
@@ -601,19 +717,11 @@ pub fn snapshot_vt(bytes: &[u8]) -> Result<Vec<u8>> {
         let primary = Terminal(decode_snapshot(&records)?);
         let switch = b"\x18\x1b[?1049l\x1b[?1047l\x1b[?47l";
         unsafe { ghostty_terminal_vt_write(primary.0, switch.as_ptr(), switch.len()) };
-        out.extend(without_screen_switches(&format(
-            primary.0,
-            GHOSTTY_FORMATTER_FORMAT_VT,
-            true,
-        )?));
+        out.extend(paint_screen_vt(primary.0, history)?);
         out.extend(kitty_replay_vt(primary.0));
         out.extend(b"\x1b[?1049h");
     }
-    out.extend(without_screen_switches(&format(
-        raw,
-        GHOSTTY_FORMATTER_FORMAT_VT,
-        true,
-    )?));
+    out.extend(paint_screen_vt(raw, history)?);
     let mut title = GhosttyString::default();
     if unsafe {
         ghostty_terminal_get(
@@ -1022,6 +1130,31 @@ mod tests {
             format(dst.0, GHOSTTY_FORMATTER_FORMAT_VT, true).unwrap()
         );
     }
+    #[test]
+    fn attach_history_repaints_only_the_requested_bottom_rows() {
+        let src = new();
+        for i in 0..14 {
+            write(&src, format!("history-{i}\r\n").as_bytes());
+        }
+        let snapshot = snapshot(&src);
+        let full = snapshot_vt(&snapshot).unwrap();
+        let zero = snapshot_vt_history(&snapshot, 0).unwrap();
+        assert!(zero.len() < full.len());
+        let dst = new();
+        write(&dst, &zero);
+        assert_eq!(text(&dst), "history-10\nhistory-11\nhistory-12\nhistory-13");
+        assert_eq!(pos(&src), pos(&dst));
+
+        let three = snapshot_vt_history(&snapshot, 3).unwrap();
+        let dst = new();
+        write(&dst, &three);
+        assert_eq!(
+            text(&dst),
+            "history-7\nhistory-8\nhistory-9\nhistory-10\nhistory-11\nhistory-12\nhistory-13"
+        );
+        assert_eq!(pos(&src), pos(&dst));
+    }
+
     #[test]
     fn snapshot_replays_alternate_screen_and_input_modes() {
         let src = new();
