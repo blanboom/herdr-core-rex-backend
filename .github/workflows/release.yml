@@ -37,12 +37,12 @@ jobs:
             asset: hc-windows-x86_64.exe
             bin: hc.exe
             strip: no
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: hc-macos-aarch64
             bin: hc
             strip: yes
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             asset: hc-macos-x86_64
             bin: hc
