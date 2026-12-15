@@ -14,7 +14,7 @@ concurrency:
 
 env:
   TAG: ${{ github.ref_name }}
-  IS_RELEASE: ${{ github.ref_type == 'tag' }}
+  IS_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
 
 jobs:
   build:
@@ -90,7 +90,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
