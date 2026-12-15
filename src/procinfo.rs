@@ -76,7 +76,14 @@ mod tests {
             .env("HC_PROCINFO_TEST", "yes")
             .spawn()
             .expect("sleep starts");
-        let found = environment(child.id(), "HC_PROCINFO_TEST");
+        let mut found = None;
+        for _ in 0..20 {
+            found = environment(child.id(), "HC_PROCINFO_TEST");
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(found.as_deref(), Some("yes"));
