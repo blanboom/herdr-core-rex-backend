@@ -13,6 +13,7 @@ use super::stream::{Decoder, Piece};
 use super::transport::{Control, Endpoint, Event, RexError};
 use crate::hc::{self, Attached, Core, Kind, Link, RpcError, Stream};
 use crate::mod_panes::{self, Decorations};
+use crate::procinfo;
 use anyhow::{Context as _, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -495,6 +496,30 @@ fn openrpc() -> Value {
     }
     schema["info"]["version"] = hc::VERSION.into();
     schema["info"]["description"] = "Terminal runtime API backed by Rex. JSON-RPC 2.0, one message per line on the hc socket (or framed after `hello`). Protocol generation 1. Errors carry a stable `data.kind`.".into();
+    if let Some(methods) = schema["methods"].as_array_mut() {
+        methods.push(json!({
+            "name": "rex.resolve_terminal",
+            "description": "Rex-backed extension used by `hc env`: resolve a live Rex block id to the bridge's permanent stock-shaped herdr-core terminal address, allocating and persisting it when needed.",
+            "paramStructure": "by-name",
+            "params": [{
+                "name": "block",
+                "required": true,
+                "schema": { "type": "string", "description": "The authoritative REX_BLOCK value, for example block:01a..." }
+            }],
+            "result": {
+                "name": "resolution",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "address": { "type": "string" },
+                        "rex_block": { "type": "string" },
+                        "rex_session": { "type": "string" }
+                    },
+                    "required": ["address", "rex_block", "rex_session"]
+                }
+            }
+        }));
+    }
     schema
 }
 
@@ -832,6 +857,10 @@ impl Inner {
                 );
             }
         }
+        let mut hints = HashMap::new();
+        for (session, listed) in &blocks {
+            hints.extend(self.identity_hints(session, listed));
+        }
         let mut s = self.lock();
         let gone: Vec<String> = s
             .order
@@ -853,7 +882,7 @@ impl Inner {
             s.views.remove(&session);
         }
         for (session, listed) in blocks {
-            Self::sync_blocks(&mut s, &session, &listed);
+            Self::sync_blocks(&mut s, &session, &listed, &hints);
         }
         Self::retab(&mut s);
         self.save(&s);
@@ -1102,8 +1131,14 @@ impl Inner {
         })
     }
 
-    /// Records the terminal blocks `session.list_blocks` reports for a session.
-    fn sync_blocks(s: &mut State, session: &str, listed: &[Value]) {
+    /// Process environments in already-running terminals, for identity recovery
+    /// after bridge state loss. This is a recovery hint only: a saved mapping
+    /// stays authoritative, and only herdr-core's t-shaped ids are accepted.
+    fn identity_hints(&self, session: &str, listed: &[Value]) -> HashMap<String, String> {
+        let mut hints = HashMap::new();
+        if !self.control.is_local() {
+            return hints;
+        }
         for b in listed {
             let Some(block) = b["block_id"].as_str() else {
                 continue;
@@ -1111,28 +1146,108 @@ impl Inner {
             if b["creator_name"].as_str().is_some_and(|c| c != TERMINAL) {
                 continue;
             }
-            s.sessions.insert(block.to_owned(), session.to_owned());
-            if s.terminals.contains_key(block) {
+            if self
+                .lock()
+                .aliases
+                .to_herdr
+                .get(block)
+                .is_some_and(|address| terminal_id_shaped(address))
+            {
                 continue;
             }
-            let address = s.aliases.to_herdr.get(block).cloned().unwrap_or_else(|| {
-                s.next_pending += 1;
-                let address = terminal_address(s.next_pending);
-                s.aliases.bind(&address, block);
-                address
-            });
-            // Rex's display label is not herdr-core's unique optional `name`;
-            // the bridge's saved metadata is.
-            let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
-            if let Some(meta) = s.terminal_meta.get(&address).cloned() {
-                for key in Self::RECORD_META_KEYS {
-                    if let Some(value) = meta.get(key) {
-                        record[key] = value.clone();
-                    }
+            let Ok(process) = self.terminal(session, block, "process", json!({})) else {
+                continue;
+            };
+            let pids = [
+                process.pointer("/child/pid").and_then(Value::as_u64),
+                process.pointer("/foreground/pid").and_then(Value::as_u64),
+            ];
+            for pid in pids.into_iter().flatten() {
+                let Ok(pid) = u32::try_from(pid) else {
+                    continue;
+                };
+                if let Some(address) = procinfo::environment(pid, "HC_TERMINAL_ID")
+                    .filter(|address| terminal_id_shaped(address))
+                {
+                    hints.insert(block.to_owned(), address);
+                    break;
                 }
             }
-            s.terminals.insert(block.to_owned(), record.clone());
-            Self::emit_terminal(s, "created", &address, record);
+        }
+        hints
+    }
+
+    /// Bind `block` to its permanent terminal id. A live process's own
+    /// HC_TERMINAL_ID is a recovery hint; otherwise the bridge allocates the
+    /// next unused stock-shaped id. Saved mappings always win over hints.
+    fn bind_terminal_address(
+        s: &mut State,
+        block: &str,
+        hints: &HashMap<String, String>,
+    ) -> String {
+        if let Some(address) = s.aliases.to_herdr.get(block) {
+            return address.clone();
+        }
+        let hinted = hints.get(block).filter(|address| {
+            terminal_id_shaped(address)
+                && s.aliases
+                    .to_rex
+                    .get(*address)
+                    .is_none_or(|rex| rex == block)
+        });
+        let address = if let Some(address) = hinted {
+            if let Some(n) = parse_terminal_id(address) {
+                s.next_pending = s.next_pending.max(n);
+            }
+            address.clone()
+        } else {
+            s.next_pending += 1;
+            terminal_address(s.next_pending)
+        };
+        s.aliases.bind(&address, block);
+        address
+    }
+
+    /// Records the terminal blocks `session.list_blocks` reports for a session.
+    fn sync_blocks(
+        s: &mut State,
+        session: &str,
+        listed: &[Value],
+        hints: &HashMap<String, String>,
+    ) {
+        // Recovery is two-pass: terminals carrying their original HC_TERMINAL_ID
+        // reclaim those ids before unhinted terminals allocate new ones. Rex does
+        // not promise that list order is creation order, so a single pass could
+        // hand a live terminal's id to an unrelated unhinted block after state loss.
+        for hinted_pass in [true, false] {
+            for b in listed {
+                let Some(block) = b["block_id"].as_str() else {
+                    continue;
+                };
+                if b["creator_name"].as_str().is_some_and(|c| c != TERMINAL) {
+                    continue;
+                }
+                if hints.contains_key(block) != hinted_pass {
+                    continue;
+                }
+                s.sessions.insert(block.to_owned(), session.to_owned());
+                if s.terminals.contains_key(block) {
+                    continue;
+                }
+                let address = Self::bind_terminal_address(s, block, hints);
+                // Rex's display label is not herdr-core's unique optional `name`;
+                // the bridge's saved metadata is.
+                let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
+                if let Some(meta) = s.terminal_meta.get(&address).cloned() {
+                    for key in Self::RECORD_META_KEYS {
+                        if let Some(value) = meta.get(key) {
+                            record[key] = value.clone();
+                        }
+                    }
+                }
+                s.terminals.insert(block.to_owned(), record.clone());
+                Self::emit_terminal(s, "created", &address, record);
+            }
         }
     }
 
@@ -1227,7 +1342,7 @@ impl Inner {
                     t["cwd"] = cwd.into();
                 }
                 if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
-                    let fg = foreground(f);
+                    let fg = foreground(f, self.control.is_local());
                     t["foreground"] = fg.clone();
                     Self::emit_terminal(&mut s, "foreground", &address, fg);
                 }
@@ -1386,9 +1501,10 @@ impl Inner {
                     self.call("session.list_blocks", json!({ "session_id": session }))
                 {
                     let listed = listed["blocks"].as_array().cloned().unwrap_or_default();
+                    let hints = self.identity_hints(session, &listed);
                     {
                         let mut s = self.lock();
-                        Self::sync_blocks(&mut s, session, &listed);
+                        Self::sync_blocks(&mut s, session, &listed, &hints);
                         Self::retab(&mut s);
                         self.save(&s);
                     }
@@ -1459,7 +1575,7 @@ impl Inner {
                 let fg = p
                     .get("foreground")
                     .filter(|f| f.is_object())
-                    .map_or(Value::Null, foreground);
+                    .map_or(Value::Null, |f| foreground(f, self.control.is_local()));
                 s.terminals.get_mut(block).unwrap()["foreground"] = fg.clone();
                 Self::emit_terminal(&mut s, "foreground", &address, fg);
             }
@@ -1539,7 +1655,7 @@ impl Inner {
     // ---- terminals ---------------------------------------------------------
 
     /// Environment herdr-core programs rely on, layered over Rex's shell defaults.
-    fn terminal_env(mut options: Value, address: &str) -> Value {
+    fn terminal_env(mut options: Value, address: &str, export_hc_socket: bool) -> Value {
         if !options["env"].is_object() {
             options["env"] = json!({});
         }
@@ -1561,6 +1677,12 @@ impl Inner {
                     "HC_TERMINAL_SOCKET".into(),
                     paths.socket.display().to_string().into(),
                 );
+                if export_hc_socket {
+                    env.insert(
+                        "HC_SOCKET".into(),
+                        paths.socket.display().to_string().into(),
+                    );
+                }
                 env.insert("HC_SESSION".into(), paths.session.into());
             }
             if let Some(cwd) = cwd {
@@ -1661,7 +1783,7 @@ impl Inner {
             self.attach_session(&id);
             id
         };
-        let options = Self::terminal_env(spec.options, &env_address);
+        let options = Self::terminal_env(spec.options, &env_address, self.control.is_local());
         let made = self
             .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": options, "label": spec.label }))
             .map_err(|e| translate("session.new_block", &e))?;
@@ -1725,7 +1847,7 @@ impl Inner {
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect();
         let explicit_cwd = p["cwd"].as_str().unwrap_or_default();
-        let cwd = if explicit_cwd.is_empty() && self.endpoint.is_local() {
+        let cwd = if explicit_cwd.is_empty() && self.control.is_local() {
             std::env::current_dir()
                 .ok()
                 .map(|path| path.display().to_string())
@@ -1799,7 +1921,7 @@ impl Inner {
         s.next_pending += 1;
         let address = terminal_address(s.next_pending);
         let env_address = Self::qualified(&s, &address);
-        let options = Self::terminal_env(options, &env_address);
+        let options = Self::terminal_env(options, &env_address, self.control.is_local());
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
         let mut record = Self::fresh_record(
             &address,
@@ -1918,6 +2040,59 @@ impl Inner {
             .into_iter()
             .map(|record| Self::shown(&s, record))
             .collect()
+    }
+
+    /// Finds the session of one Rex block and returns that session's block list.
+    /// `hc env` can race the block-created event, so resolution must ask Rex
+    /// directly instead of waiting for the event pump.
+    fn find_block(&self, block: &str) -> Result<Option<(String, Vec<Value>)>> {
+        let list = self
+            .call("session.list", json!({}))
+            .map_err(|e| translate("session.list", &e))?;
+        for session in list["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["session_id"].as_str().map(str::to_owned))
+        {
+            let listed = self
+                .call("session.list_blocks", json!({ "session_id": session }))
+                .map_err(|e| translate("session.list_blocks", &e))?["blocks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if listed.iter().any(|b| b["block_id"].as_str() == Some(block)) {
+                return Ok(Some((session, listed)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The permanent herdr-core address of a Rex-native block. This is the
+    /// generic bridge-side half of shell integration: the shell supplies its
+    /// authoritative REX_BLOCK, and the bridge is the single owner of t-shaped
+    /// id allocation and persistence.
+    fn resolve_rex_block(&self, block: &str) -> Result<Value> {
+        let suffix = block.strip_prefix("block:").unwrap_or_default();
+        if suffix.len() < 4
+            || suffix.len() > 128
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(rpc("invalid_params", "bad Rex block id"));
+        }
+        if let Some((session, listed)) = self.find_block(block)? {
+            let hints = self.identity_hints(&session, &listed);
+            let mut s = self.lock();
+            Self::bind_terminal_address(&mut s, block, &hints);
+            Self::sync_blocks(&mut s, &session, &listed, &hints);
+            Self::retab(&mut s);
+            self.save(&s);
+            let address = Self::address(&s, block);
+            return Ok(json!({ "address": address, "rex_block": block, "rex_session": session }));
+        }
+        Err(rpc("not_found", format!("no Rex terminal {block}")))
     }
 
     fn spawn_failed(&self, address: &str) {
@@ -2407,7 +2582,7 @@ impl Inner {
                     format!("cannot write the file on the terminal's machine: {e:#}"),
                 )
             })?
-        } else if self.endpoint.is_local() {
+        } else if self.control.is_local() {
             let root = self.files_root();
             put::stage_local(&root, &terminal, name, &bytes)
                 .map_err(|e| rpc("internal", format!("cannot write the file: {e}")))?
@@ -2455,7 +2630,7 @@ impl Inner {
                         tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
                     }
                 });
-        } else if self.endpoint.is_local() {
+        } else if self.control.is_local() {
             let dir = self.files_root().join(terminal);
             if let Err(error) = std::fs::remove_dir_all(&dir)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -3241,15 +3416,42 @@ impl Hosts {
     }
 }
 
-/// Rex's foreground process as herdr-core reports one.
-fn foreground(f: &Value) -> Value {
-    let name = f
+/// Rex's foreground process as herdr-core reports one. Like stock herdr-core,
+/// the command line and folder come from the operating system when the process
+/// is on this machine; Rex deliberately does not send full argv itself.
+fn foreground(f: &Value, local_os: bool) -> Value {
+    let fallback_name = f
         .get("script")
         .or_else(|| f.get("name"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let name = name.rsplit('/').next().unwrap_or(name);
-    json!({ "pid": f["pid"], "name": name, "argv": [f.get("argv0").and_then(Value::as_str).unwrap_or(name)], "cwd": f["cwd"].as_str().unwrap_or_default() })
+    let fallback_name = fallback_name.rsplit('/').next().unwrap_or(fallback_name);
+    let fallback_argv = vec![
+        f.get("argv0")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_name)
+            .to_owned(),
+    ];
+    let fallback_cwd = f["cwd"].as_str().unwrap_or_default().to_owned();
+    let os = local_os
+        .then(|| f["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()))
+        .flatten()
+        .and_then(procinfo::foreground);
+    let name = os
+        .as_ref()
+        .map(|facts| facts.name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback_name.to_owned());
+    let argv = os
+        .as_ref()
+        .map(|facts| facts.argv.clone())
+        .filter(|argv| !argv.is_empty())
+        .unwrap_or(fallback_argv);
+    let cwd = os
+        .map(|facts| facts.cwd)
+        .filter(|cwd| !cwd.is_empty())
+        .unwrap_or(fallback_cwd);
+    json!({ "pid": f["pid"], "name": name, "argv": argv, "cwd": cwd })
 }
 
 impl Link for RexLink {
@@ -3314,6 +3516,9 @@ impl Link for RexLink {
                 let (server, local) = self.route(address)?;
                 server.record(local)
             }
+            "rex.resolve_terminal" => self
+                .on(&params)?
+                .resolve_rex_block(params["block"].as_str().unwrap_or_default()),
             "terminal.keep" => {
                 let (server, local) = self.route(address)?;
                 let mut params = params.clone();
@@ -3391,6 +3596,7 @@ impl Link for RexLink {
                     "backend": "rex",
                     "rex_version": rex_version,
                     "endpoint": self.home.endpoint.origin,
+                    "rex_local": self.home.control.is_local(),
                 }))
             }
             other => Err(rpc(
@@ -3583,6 +3789,19 @@ mod tests {
             assert_eq!(parse_terminal_id(address), Some(n));
         }
         assert!(terminal_id_shaped("t9zzzzzzzzzz"));
+    }
+
+    #[test]
+    fn hinted_terminal_ids_are_recovered_before_unhinted_allocation() {
+        let mut state = State::default();
+        let listed = vec![
+            json!({ "block_id": "block:unhinted" }),
+            json!({ "block_id": "block:hinted" }),
+        ];
+        let hints = HashMap::from([("block:hinted".to_owned(), "t7".to_owned())]);
+        Inner::sync_blocks(&mut state, "session:test", &listed, &hints);
+        assert_eq!(state.aliases.to_herdr["block:hinted"], "t7");
+        assert_ne!(state.aliases.to_herdr["block:unhinted"], "t7");
     }
 
     #[test]

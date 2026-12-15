@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use herdr_rex_bridge::{daemon, hc_paths, ipc, rex::transport::Endpoint};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -134,6 +134,13 @@ enum Cmd {
     Templates,
     /// Every API method with its JSON Schema, for app builders.
     Schema,
+    /// Print HC_TERMINAL_* assignments for the Rex terminal this shell is in.
+    Env(EnvArgs),
+    /// Print the shell hook that gives Rex-native terminals HC_TERMINAL_*.
+    ShellInit {
+        #[arg(value_enum)]
+        shell: ShellKind,
+    },
     /// Speak the protocol over stdin/stdout (`ssh box hc connect`).
     Connect {
         /// The hc session to reach, like HC_SESSION.
@@ -163,6 +170,91 @@ enum Cmd {
     /// Internal: run the endpoint service. Not a user command.
     #[command(hide = true, name = "__serve-rex")]
     ServeRex,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ShellKind {
+    Sh,
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
+#[derive(Args)]
+struct EnvArgs {
+    /// Shell syntax to print (default: sh-compatible).
+    #[arg(long, value_enum, default_value_t = ShellKind::Sh)]
+    shell: ShellKind,
+    /// Rex block id; default is REX_BLOCK.
+    #[arg(long, value_name = "BLOCK")]
+    rex_block: Option<String>,
+    /// herdr-core session to resolve against (default: HC_SESSION/default).
+    #[arg(long, value_name = "SESSION")]
+    session: Option<String>,
+    /// herdr-core socket to resolve against (default: normal hc discovery).
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+}
+
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn env_script(shell: ShellKind, values: &[(&str, String)]) -> String {
+    values
+        .iter()
+        .map(|(key, value)| match shell {
+            ShellKind::Sh | ShellKind::Bash | ShellKind::Zsh => {
+                format!("export {key}={};", sh_quote(value))
+            }
+            ShellKind::Fish => format!("set -gx {key} {};", sh_quote(value)),
+            ShellKind::Powershell => format!("$env:{key} = {};", powershell_quote(value)),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn shell_init(shell: ShellKind, session: &str, socket: &std::path::Path) -> String {
+    let shell_name = match shell {
+        ShellKind::Sh => "sh",
+        ShellKind::Bash => "bash",
+        ShellKind::Zsh => "zsh",
+        ShellKind::Fish => "fish",
+        ShellKind::Powershell => "powershell",
+    };
+    let command = format!(
+        "hc env --shell {} --session {} --socket {}",
+        shell_name,
+        sh_quote(session),
+        sh_quote(&socket.display().to_string())
+    );
+    match shell {
+        ShellKind::Sh | ShellKind::Bash | ShellKind::Zsh => format!(
+            r#"if [ -n "${{REX_BLOCK-}}" ] && [ "${{HC_REX_BLOCK-}}" != "$REX_BLOCK" ] && [ -z "${{HC_TERMINAL_ID-}}" ]; then
+  eval "$({command} 2>/dev/null)"
+fi"#
+        ),
+        ShellKind::Fish => format!(
+            r#"if test -n "$REX_BLOCK"; and test "$HC_REX_BLOCK" != "$REX_BLOCK"; and test -z "$HC_TERMINAL_ID"
+    {command} 2>/dev/null | source
+end"#
+        ),
+        ShellKind::Powershell => {
+            let command = format!(
+                "hc env --shell powershell --session {} --socket {}",
+                powershell_quote(session),
+                powershell_quote(&socket.display().to_string())
+            );
+            format!(
+                "if ($env:REX_BLOCK -and $env:HC_REX_BLOCK -ne $env:REX_BLOCK -and -not $env:HC_TERMINAL_ID) {{\n  {command} 2>$null | Invoke-Expression\n}}"
+            )
+        }
+    }
 }
 
 #[derive(Args)]
@@ -363,6 +455,7 @@ fn error_json(kind: &str, message: impl Into<String>) -> anyhow::Error {
 struct Rpc {
     stream: ipc::Stream,
     next_id: u64,
+    status: Value,
 }
 
 impl Rpc {
@@ -387,8 +480,38 @@ impl Rpc {
     }
 }
 
+/// Whether the bridge says Rex is local. Bridges before `rex_local` only
+/// report the endpoint: local sockets are safe to infer, while network
+/// endpoints stay conservative except for clear loopback names.
+fn status_rex_local(status: &Value) -> bool {
+    if let Some(local) = status["rex_local"].as_bool() {
+        return local;
+    }
+    let origin = status["endpoint"].as_str().unwrap_or_default();
+    if origin.starts_with("unix://") || origin.starts_with("npipe://") {
+        return true;
+    }
+    if !origin.starts_with("ws://") && !origin.starts_with("wss://") {
+        return false;
+    }
+    url::Url::parse(origin)
+        .ok()
+        .and_then(|url| {
+            url.host().map(|host| match host {
+                url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn validate(stream: ipc::Stream) -> Result<Rpc> {
-    let mut rpc = Rpc { stream, next_id: 0 };
+    let mut rpc = Rpc {
+        stream,
+        next_id: 0,
+        status: Value::Null,
+    };
     let status = rpc.call("server.status", json!({}))?;
     if status["backend"] != "rex" {
         bail!(
@@ -396,6 +519,7 @@ fn validate(stream: ipc::Stream) -> Result<Rpc> {
             hc_paths::from_env()?.socket.display()
         );
     }
+    rpc.status = status;
     Ok(rpc)
 }
 
@@ -444,6 +568,27 @@ fn connect_stream() -> Result<ipc::Stream> {
 
 fn connect() -> Result<Rpc> {
     validate(connect_stream()?)
+}
+
+/// `hc env` runs in shell startup files. Unlike ordinary commands it must not
+/// start a bridge whose Rex endpoint may be wrong, and it must finish quickly
+/// even when no bridge is running yet; a later shell can resolve once the
+/// configured service is up.
+fn connect_existing() -> Result<Rpc> {
+    let paths = hc_paths::from_env()?;
+    let deadline = Instant::now() + Duration::from_millis(750);
+    loop {
+        match ipc::connect(&paths.socket) {
+            Ok(stream) => return validate(stream),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(error).context(format!(
+                    "the Rex-backed hc service is not serving {}",
+                    paths.socket.display()
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
 }
 
 fn print_result(value: &Value, human: String, json_out: bool) {
@@ -541,17 +686,67 @@ fn run_command(cli: &Cli) -> Result<i32> {
         // Apply this before the first endpoint probe: connect() otherwise starts
         // or validates the unrelated default session.
         // SAFETY: this process has not started worker threads yet.
-        unsafe { std::env::set_var("HC_SESSION", session) };
+        unsafe {
+            std::env::set_var("HC_SESSION", session);
+            // A terminal exports the socket of the session it belongs to. An
+            // explicit switch to another session must not silently reuse it.
+            std::env::remove_var("HC_SOCKET");
+        }
+    }
+
+    if let Cmd::ShellInit { shell } = cmd {
+        let paths = hc_paths::from_env()?;
+        println!("{}", shell_init(*shell, &paths.session, &paths.socket));
+        return Ok(0);
+    }
+    if let Cmd::Env(args) = cmd {
+        if let Some(session) = &args.session {
+            unsafe { std::env::set_var("HC_SESSION", session) };
+        }
+        if let Some(socket) = &args.socket {
+            unsafe { std::env::set_var("HC_SOCKET", socket) };
+        }
+        let block = args
+            .rex_block
+            .clone()
+            .or_else(|| std::env::var("REX_BLOCK").ok())
+            .unwrap_or_default();
+        if block.is_empty() {
+            bail!("hc env needs REX_BLOCK or --rex-block");
+        }
     }
 
     let json_out = cli.json || !std::io::stdout().is_terminal();
-    let mut rpc = connect()?;
+    let mut rpc = if matches!(cmd, Cmd::Env(_)) {
+        connect_existing()?
+    } else {
+        connect()?
+    };
     match cmd {
         Cmd::ServeRex => unreachable!(),
+        Cmd::ShellInit { .. } => unreachable!(),
+        Cmd::Env(args) => {
+            let block = args
+                .rex_block
+                .clone()
+                .or_else(|| std::env::var("REX_BLOCK").ok())
+                .unwrap_or_default();
+            let result = rpc.call("rex.resolve_terminal", json!({ "block": block }))?;
+            let paths = hc_paths::from_env()?;
+            let values = [
+                ("HC_SESSION", paths.session.clone()),
+                ("HC_SOCKET", paths.socket.display().to_string()),
+                (
+                    "HC_TERMINAL_ID",
+                    result["address"].as_str().unwrap_or_default().to_owned(),
+                ),
+                ("HC_TERMINAL_SOCKET", paths.socket.display().to_string()),
+                ("HC_REX_BLOCK", block),
+            ];
+            println!("{}", env_script(args.shell, &values));
+        }
         Cmd::Run(args) => {
-            let home_is_local = Endpoint::discover(None)
-                .map(|endpoint| endpoint.is_local())
-                .unwrap_or(true);
+            let home_is_local = status_rex_local(&rpc.status);
             let cwd = if args.on.is_none() && home_is_local {
                 from_here(&args.cwd)
             } else {
@@ -1264,7 +1459,10 @@ fn main() {
     match run_command(&cli) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            let json_error = cli.json || !std::io::stdout().is_terminal();
+            // `hc env` is evaluated by shell hooks: failure must produce no
+            // stdout, or a JSON error document would itself be evaluated.
+            let json_error = (cli.json || !std::io::stdout().is_terminal())
+                && !matches!(cli.cmd, Some(Cmd::Env(_)));
             if json_error {
                 let value = error
                     .downcast_ref::<RpcFailure>()
@@ -1283,7 +1481,31 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTACH_RESET, find_detach};
+    use super::{ATTACH_RESET, find_detach, status_rex_local};
+    use serde_json::json;
+
+    #[test]
+    fn old_bridge_statuses_are_conservative_about_remote_endpoints() {
+        assert!(status_rex_local(&json!({"rex_local": true})));
+        assert!(!status_rex_local(&json!({"rex_local": false})));
+        assert!(status_rex_local(
+            &json!({"endpoint": "unix:///tmp/rex.sock"})
+        ));
+        assert!(status_rex_local(
+            &json!({"endpoint": "npipe:////./pipe/rex"})
+        ));
+        assert!(status_rex_local(
+            &json!({"endpoint": "ws://localhost:8080"})
+        ));
+        assert!(status_rex_local(
+            &json!({"endpoint": "ws://127.0.0.2:8080"})
+        ));
+        assert!(!status_rex_local(&json!({"endpoint": "ssh://example.com"})));
+        assert!(!status_rex_local(
+            &json!({"endpoint": "ws://192.0.2.10:8080"})
+        ));
+        assert!(!status_rex_local(&json!({})));
+    }
 
     #[test]
     fn attach_reset_leaves_alternate_screens_and_restores_defaults() {

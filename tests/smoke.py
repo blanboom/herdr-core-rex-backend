@@ -108,6 +108,7 @@ class SmokeTest(unittest.TestCase):
                        XDG_CONFIG_HOME=str(root / "config"),
                        HC_SOCKET=str(root / "hc.sock"),
                        REX_RUNTIME_DIR=str(root / "rex-run"),
+                       PATH=f"{HC.parent}:{os.environ['PATH']}",
                        SHELL="/bin/sh")
             endpoint = f"unix://{root}/rex-run/server.sock"
             bridge_pid = None
@@ -142,6 +143,7 @@ class SmokeTest(unittest.TestCase):
                 status = json.loads(waiting_out)
                 self.assertEqual(status["backend"], "rex")
                 self.assertEqual(status["endpoint"], endpoint)
+                self.assertIs(status["rex_local"], True)
                 bridge_pid = status["pid"]
 
                 native_out = subprocess.run(
@@ -153,6 +155,32 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(native_listed["state"], "live")
                 self.assertRegex(native_listed["address"], r"^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$")
                 native_address = native_listed["address"]
+                env_hook = subprocess.run(
+                    [str(HC), "env"], env=dict(env, REX_BLOCK=native_block),
+                    capture_output=True, timeout=20)
+                self.assertEqual(env_hook.returncode, 0, env_hook.stderr.decode())
+                exported = {}
+                for line in env_hook.stdout.decode().splitlines():
+                    key, rest = line.removeprefix("export ").split("=", 1)
+                    exported[key] = rest.rstrip(";").strip("'")
+                self.assertEqual(exported["HC_TERMINAL_ID"], native_address)
+                self.assertEqual(exported["HC_REX_BLOCK"], native_block)
+                self.assertEqual(exported["HC_TERMINAL_SOCKET"], env["HC_SOCKET"])
+                self.assertEqual(exported["HC_SOCKET"], env["HC_SOCKET"])
+                self.assertEqual(exported["HC_SESSION"], env["HC_SESSION"])
+                zsh_hook = subprocess.run(
+                    [str(HC), "shell-init", "zsh"], env=env, capture_output=True, timeout=10)
+                self.assertEqual(zsh_hook.returncode, 0)
+                self.assertIn("hc env --shell zsh", zsh_hook.stdout.decode())
+                self.assertIn("--session", zsh_hook.stdout.decode())
+                self.assertIn("--socket", zsh_hook.stdout.decode())
+                self.assertIn("HC_TERMINAL_ID", zsh_hook.stdout.decode())
+                env_command = "hc env --shell sh --session {} --socket {}".format(
+                    shlex.quote(env["HC_SESSION"]), shlex.quote(env["HC_SOCKET"]))
+                hc_json("send", native_address,
+                        "eval \"$({})\"; printf \"hookenv:%s:%s:%s\\n\" \"$HC_TERMINAL_ID\" \"$HC_REX_BLOCK\" \"$HC_SESSION\"".format(env_command))
+                hook_line = eventually(lambda: next((line for line in hc_json("read", native_address)["text"].splitlines() if line.startswith("hookenv:")), None))
+                self.assertEqual(hook_line, f"hookenv:{native_address}:{native_block}:{env['HC_SESSION']}")
 
                 ran = hc_json("run", "--name", "echo-ok", "--", "echo", "smoke-output")
                 self.assertEqual(ran["output"], "smoke-output")
@@ -198,6 +226,9 @@ class SmokeTest(unittest.TestCase):
                     + "exec(\"while len(d)<20:\\n d+=os.read(0,20-len(d))\");" \
                     + "sys.stdout.write('mouse:'+d.hex()+'\\n');sys.stdout.flush()"
                 hc_json("run", "--bg", "--name", "mouse-probe", "--", "python3", "-c", mouse_script)
+                full_argv = eventually(lambda: (lambda t: t["foreground"]["argv"] if "mouse:" in "".join(t["foreground"]["argv"]) else None)(hc_json("get", "mouse-probe")))
+                self.assertGreater(len(full_argv), 2)
+                self.assertEqual(full_argv[0].split("/")[-1], "python3")
                 events = subprocess.Popen(
                     [str(HC), "events", "--terminal", "interactive"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -432,12 +463,26 @@ class SmokeTest(unittest.TestCase):
                 framed.close()
                 framed = None
 
+                before_restart = {t["address"] for t in hc_json("ls", "--all")["terminals"]}
                 old_pid = bridge_pid
                 os.kill(old_pid, signal.SIGTERM)
                 restarted = eventually(lambda: (lambda st: st if st["pid"] != old_pid else None)(hc_json("server", "status")))
                 self.assertEqual(restarted["core"], status["core"])
                 bridge_pid = restarted["pid"]
                 self.assertIn("smoke-typed", hc_json("read", "interactive")["text"])
+                after_restart = {t["address"] for t in hc_json("ls", "--all")["terminals"]}
+                self.assertEqual(after_restart, before_restart)
+                interactive_address = hc_json("get", "interactive")["address"]
+
+                # If the bridge state file is lost, a live terminal's own
+                # HC_TERMINAL_ID is the recovery source for the same address.
+                os.kill(bridge_pid, signal.SIGTERM)
+                bridge_state = root / "state" / "herdr-rex-bridge"
+                for saved in bridge_state.glob("*.json"):
+                    saved.unlink()
+                eventually(lambda: (lambda st: st if st["pid"] not in (old_pid, bridge_pid) else None)(hc_json("server", "status")))
+                bridge_pid = hc_json("server", "status")["pid"]
+                self.assertEqual(hc_json("get", interactive_address)["address"], interactive_address)
 
                 stock = os.environ.get("STOCK_HC")
                 if stock:

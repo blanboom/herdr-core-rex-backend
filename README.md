@@ -107,6 +107,48 @@ The `via` mode is retained for compatibility with earlier versions of this
 repository; new installations should use the `hc` command and its automatic
 service instead.
 
+
+## Terminal environment contract
+
+As in stock herdr-core, terminals created with `hc run` receive
+`HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, and `HC_SESSION`. The bridge allocates
+stock-shaped `t...` ids, persists the Rex block ↔ terminal id mapping, and can
+recover an id from a live terminal's own `HC_TERMINAL_ID` if its state file is
+lost. `terminal.list`/`terminal.get` therefore keep the same address across
+bridge restarts, and local foreground records include the operating system's
+full `argv` rather than only Rex's process name.
+
+Terminals created directly by Rex (a Rex tab/split or `rex new`) cannot have
+variables added to an already-running process by the bridge. Add the generic
+shell hook once so those shells resolve their authoritative `REX_BLOCK` through
+the same bridge-owned id allocator as they start:
+
+```sh
+hc shell-init zsh         # bash, sh, fish and powershell are also supported
+```
+
+For zsh, put the printed lines in `~/.zshenv` (this also covers non-interactive
+commands). For bash, use a shared file sourced from both `~/.bash_profile` and
+`~/.bashrc`; for fish, a file under `~/.config/fish/conf.d/`; for PowerShell,
+the shell profile. The generated hook is small. It also pins the herdr-core session/socket that
+were current when it was generated, so a Rex-native shell resolves the same
+bridge-owned identity even when it did not inherit `HC_SESSION` or `HC_SOCKET`:
+
+```sh
+if [ -n "${REX_BLOCK-}" ] && [ "${HC_REX_BLOCK-}" != "$REX_BLOCK" ] && [ -z "${HC_TERMINAL_ID-}" ]; then
+  eval "$(hc env --shell sh --session 'default' --socket '/run/user/1000/herdr-core/default.sock' 2>/dev/null)"
+fi
+```
+
+This is not agent-specific: it gives every Rex-native shell the same standard
+`HC_TERMINAL_*` contract as stock herdr-core. The hook only fills a missing
+`HC_TERMINAL_ID`, so it does not replace the launch session/socket of terminals
+already created through `hc run`. Terminals that were already
+running before the hook was installed cannot be rewritten by the OS; new or
+restarted terminals get the variables. Commands started with Rex's `--shell=none`
+never run shell startup files, so Rex itself would need a default-environment
+feature before those direct commands can receive the hook contract.
+
 ## herdr-app integration
 
 herdr-app talks to core through `hc connect` using framed herdr-core protocol.
@@ -124,6 +166,8 @@ Implemented Rex-backed behavior includes:
 
 - session, window, tab/pane-layout, and terminal discovery
 - terminal creation through `hc run` (foreground and background forms)
+- stable stock-shaped terminal ids, `HC_TERMINAL_*` environment integration for
+  Rex-native shells, and full local foreground argv
 - interactive framed attach and raw `connect` passthrough
 - terminal output/history rendering, send, keys, resize, interrupt, wait, kill,
   remove, labels, and keep/record state where Rex can represent it

@@ -53,26 +53,16 @@ pub struct Endpoint {
     pub origin: String,
 }
 
-impl Endpoint {
-    pub fn is_local(&self) -> bool {
-        if self.origin.starts_with("unix://") || self.origin.starts_with("npipe://") {
-            return true;
+fn tcp_pair_is_local(tcp: &TcpStream) -> bool {
+    match (tcp.local_addr(), tcp.peer_addr()) {
+        (Ok(local), Ok(peer)) => {
+            local.ip() == peer.ip() || (local.ip().is_loopback() && peer.ip().is_loopback())
         }
-        if !self.origin.starts_with("ws://") && !self.origin.starts_with("wss://") {
-            return false;
-        }
-        Url::parse(&self.origin)
-            .ok()
-            .and_then(|url| {
-                url.host().map(|host| match host {
-                    Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-                    Host::Ipv4(ip) => ip.is_loopback(),
-                    Host::Ipv6(ip) => ip.is_loopback(),
-                })
-            })
-            .unwrap_or(false)
+        _ => false,
     }
+}
 
+impl Endpoint {
     /// `configured` (settings.json `rex_server`: a socket path or origin), else
     /// `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock`
     /// (`/run/user/<uid>/rex/server.sock` without it). An empty value counts as
@@ -811,6 +801,21 @@ pub(crate) enum RexStream {
 }
 
 impl RexStream {
+    /// Whether this transport's terminal processes run on this machine.
+    fn local_endpoint(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            RexStream::Unix(_) => true,
+            RexStream::Tcp(tcp) => tcp_pair_is_local(tcp),
+            RexStream::Tls(tls) => tcp_pair_is_local(&tls.sock),
+            // SSH may use a local TCP connection to the ssh client, but the
+            // terminal processes belong to the remote host by definition.
+            RexStream::Ssh(_) => false,
+            #[cfg(windows)]
+            RexStream::Pipe(_) => true,
+        }
+    }
+
     fn tcp(&self) -> Option<&TcpStream> {
         match self {
             #[cfg(unix)]
@@ -1020,6 +1025,7 @@ struct Routes {
 }
 
 pub struct Control {
+    local: bool,
     routes: Arc<Mutex<Routes>>,
     next_id: AtomicU64,
     /// Requests for the IO thread. Dropping it (`close`, or with `Control`)
@@ -1031,6 +1037,11 @@ pub struct Control {
 }
 
 impl Control {
+    /// Whether this control connection's terminal processes run on this machine.
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
     /// Opens the connection and says hello as `client_label` (API revision 7).
     pub fn connect(endpoint: &Endpoint, client_label: &str) -> Result<Arc<Control>> {
         Control::connect_resuming(endpoint, client_label, None)
@@ -1066,6 +1077,7 @@ impl Control {
         socket.get_ref().set_read_timeout(None)?;
         socket.get_ref().set_write_timeout(None)?;
         socket.get_ref().set_nonblocking(true)?;
+        let local = socket.get_ref().local_endpoint();
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (outgoing, requests) = mpsc::channel::<String>();
@@ -1088,6 +1100,7 @@ impl Control {
                 }
             })?;
         Ok(Arc::new(Control {
+            local,
             routes,
             next_id: AtomicU64::new(1),
             outgoing: Mutex::new(Some(outgoing)),
@@ -1500,23 +1513,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn loopback_websockets_count_as_local() {
-        for (origin, local) in [
-            ("unix:///tmp/rex.sock", true),
-            ("npipe:////./pipe/rex-test", true),
-            ("ws://localhost:1234", true),
-            ("ws://127.0.0.1:42", true),
-            ("wss://[::1]:456", true),
-            ("wss://rex.example", false),
-            ("ssh://example.com", false),
-            ("ssh://alice@localhost", false),
-        ] {
-            assert_eq!(
-                Endpoint::parse(origin).unwrap().is_local(),
-                local,
-                "{origin}"
-            );
-        }
+    fn loopback_alias_tcp_pairs_count_as_local() {
+        let Ok(listener) = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)) else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let Ok(client) = TcpStream::connect(address) else {
+            return;
+        };
+        assert!(tcp_pair_is_local(&client));
     }
 
     #[test]
