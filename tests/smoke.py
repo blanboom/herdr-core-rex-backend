@@ -22,11 +22,12 @@ def eventually(fn, timeout=15):
 
 
 class Framed:
-    def __init__(self, args, env):
+    def __init__(self, args, env, credit=True):
         self.p = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.buffer = bytearray()
         self.serial = 0
         self.events = []
+        self.credit = credit
         self.p.stdin.write(b'{"jsonrpc":"2.0","id":0,"method":"hello","params":{"framed":true}}\n')
         self.p.stdin.flush()
         self.hello = json.loads(self.p.stdout.readline())["result"]
@@ -43,7 +44,7 @@ class Framed:
                 if len(self.buffer) >= 9 + n:
                     payload = bytes(self.buffer[9:9+n])
                     del self.buffer[:9+n]
-                    if ch and kind == 0:
+                    if ch and kind == 0 and self.credit:
                         self.send(ch, 1, struct.pack("<I", len(payload)))
                     return ch, kind, payload
             left = end - time.monotonic()
@@ -437,6 +438,26 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn(b"\x1b_Ga=t,f=32,i=7,s=1,v=1,q=2;/wAA/w==\x1b\\", replay)
                 self.assertIn(b"\x1b_Ga=p,i=7", replay)
 
+                framed.send(channel, 0, b"python3 -c 'for i in range(2200): print(\"hist-%05d-\"%i+\"x\"*140)'; echo large-history-rea\"\"dy\n")
+                framed.until_text(channel, b"large-history-ready")
+                uncredited = Framed([str(HC), "connect"], env, credit=False)
+                try:
+                    zero = uncredited.call("terminal.attach", {
+                        "terminal": "interactive", "observe": True, "cols": 80, "rows": 24, "history": 0,
+                    })
+                    zero_out = uncredited.until_text(zero["channel"], b"large-history-ready")
+                    self.assertNotIn(b"hist-00000", zero_out)
+                    self.assertLess(len(zero_out), 128 * 1024)
+
+                    deep = uncredited.call("terminal.attach", {
+                        "terminal": "interactive", "observe": True, "cols": 80, "rows": 24, "history": 5000,
+                    })
+                    deep_out = uncredited.until_text(deep["channel"], b"large-history-ready")
+                    self.assertIn(b"hist-00000", deep_out)
+                    self.assertGreater(len(deep_out), 256 * 1024)
+                finally:
+                    uncredited.close()
+
                 event_channel = subscribed["channel"]
                 framed.call("terminal.label", {"terminal": unnamed_a["address"], "labels": {"test.event": "other"}})
                 framed.call("terminal.label", {"terminal": "interactive", "labels": {"test.event": "mine"}})
@@ -450,7 +471,7 @@ class SmokeTest(unittest.TestCase):
                 observed = framed.call("terminal.attach", {
                     "terminal": "interactive", "observe": True, "cols": 37, "rows": 11,
                 })
-                framed.until_text(observed["channel"], b"smoke-typed")
+                framed.until_text(observed["channel"], b"large-history-ready")
                 framed.send(observed["channel"], 0, b"echo observe-input-forbidden\n")
                 time.sleep(.5)
                 size = framed.call("terminal.get", {"terminal": "interactive"})
@@ -469,7 +490,7 @@ class SmokeTest(unittest.TestCase):
                 restarted = eventually(lambda: (lambda st: st if st["pid"] != old_pid else None)(hc_json("server", "status")))
                 self.assertEqual(restarted["core"], status["core"])
                 bridge_pid = restarted["pid"]
-                self.assertIn("smoke-typed", hc_json("read", "interactive")["text"])
+                self.assertIn("large-history-ready", hc_json("read", "interactive")["text"])
                 after_restart = {t["address"] for t in hc_json("ls", "--all")["terminals"]}
                 self.assertEqual(after_restart, before_restart)
                 interactive_address = hc_json("get", "interactive")["address"]
@@ -491,7 +512,7 @@ class SmokeTest(unittest.TestCase):
                     self.assertIn("terminals", json.loads(stock_result.stdout))
                     stock_read = subprocess.run([stock, "read", "interactive"], env=env, capture_output=True, timeout=10)
                     self.assertEqual(stock_read.returncode, 0, stock_read.stderr.decode())
-                    self.assertIn("smoke-typed", stock_read.stdout.decode())
+                    self.assertIn("large-history-ready", stock_read.stdout.decode())
                     self.assertNotIn(b'"complete"', stock_read.stdout)
 
                     stock_env = dict(env,
