@@ -194,6 +194,10 @@ class SmokeTest(unittest.TestCase):
                     rm_events.stderr.close()
 
                 interactive_run = hc_json("run", "--bg", "--name", "interactive", "bash")
+                mouse_script = "import os,sys,tty;tty.setraw(0);sys.stdout.write('ready\\n');sys.stdout.flush();d=b'';" \
+                    + "exec(\"while len(d)<20:\\n d+=os.read(0,20-len(d))\");" \
+                    + "sys.stdout.write('mouse:'+d.hex()+'\\n');sys.stdout.flush()"
+                hc_json("run", "--bg", "--name", "mouse-probe", "--", "python3", "-c", mouse_script)
                 events = subprocess.Popen(
                     [str(HC), "events", "--terminal", "interactive"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -242,6 +246,28 @@ class SmokeTest(unittest.TestCase):
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)
+                upload = root / "pasted image.PNG"
+                payload = bytes([0x89, 80, 78, 71, 0, 1, 2, 3, 255])
+                upload.write_bytes(payload)
+                put_out = subprocess.run(
+                    [str(HC), "put", "--json", "interactive", str(upload)],
+                    env=env, capture_output=True, timeout=20)
+                self.assertEqual(put_out.returncode, 0, put_out.stderr.decode())
+                put = json.loads(put_out.stdout)
+                self.assertEqual(put["bytes"], len(payload))
+                put_path = pathlib.Path(put["path"])
+                self.assertEqual(put_path.read_bytes(), payload)
+                self.assertEqual(put_path.suffix, ".PNG")
+                cleanup_run = hc_json("run", "--bg", "--name", "put-cleanup", "bash")
+                cleanup_put = hc_json("put", "put-cleanup", str(upload))
+                cleanup_path = pathlib.Path(cleanup_put["path"])
+                self.assertTrue(cleanup_path.exists())
+                hc_json("read", "put-cleanup")
+                hc("send", "put-cleanup", "exit")
+                hc_json("wait", "put-cleanup", "--timeout", "3")
+                hc("rm", "put-cleanup")
+                self.assertFalse(cleanup_path.parent.exists())
+                self.assertEqual(cleanup_run["name"], "put-cleanup")
                 plain_read = hc("read", "interactive")
                 self.assertIn("smoke-typed", plain_read.stdout.decode())
                 self.assertNotIn(b'"complete"', plain_read.stdout)
@@ -310,6 +336,16 @@ class SmokeTest(unittest.TestCase):
                     "run", "--on", "remote1", "--name", "remote-child", "true")
                 self.assertEqual(remote_child["parent"], interactive_run["address"])
                 self.assertEqual(remote_child["die_with_parent"], True)
+                remote_live = hc_json("run", "--on", "remote1", "--bg", "--name", "remote-live", "bash")
+                remote_put = hc_json("put", remote_live["address"], str(upload))
+                self.assertEqual(remote_put["bytes"], len(payload))
+                remote_path = pathlib.Path(remote_put["path"])
+                self.assertEqual(remote_path.read_bytes(), payload)
+                hc_json("read", remote_live["address"])
+                hc("send", remote_live["address"], "exit")
+                hc_json("wait", remote_live["address"], "--timeout", "3")
+                hc("rm", remote_live["address"])
+                self.assertFalse(remote_path.parent.exists())
                 removed = hc_json("machine", "rm", "remote1")
                 self.assertEqual(removed["removed"], True)
 
@@ -340,9 +376,35 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(attached["resize_notifications"], False)
                 self.assertEqual(attached["size_control"], False)
                 channel = attached["channel"]
+                framed.send(channel, 3, struct.pack("<HH", 97, 31))
+                eventually(lambda: (lambda size: size if (size["cols"], size["rows"]) == (97, 31) else None)(framed.call("terminal.get", {"terminal": "interactive"})))
+                framed.send(channel, 3, struct.pack("<HH", 80, 24))
+                eventually(lambda: (lambda size: size if (size["cols"], size["rows"]) == (80, 24) else None)(framed.call("terminal.get", {"terminal": "interactive"})))
                 framed.send(channel, 0, b"echo framed-input-ok\n")
                 output = framed.until_text(channel, b"framed-input-ok")
                 self.assertNotIn(b"GHOSTSNP", output)
+
+                mouse = framed.call("terminal.attach", {"terminal": "mouse-probe", "cols": 80, "rows": 24})
+                framed.until_text(mouse["channel"], b"ready")
+                framed.send(mouse["channel"], 0, b"\x1b[<0;12;7M\x1b[<0;12;7m")
+                mouse_out = framed.until_text(mouse["channel"], b"mouse:")
+                self.assertIn(b"mouse:1b5b3c303b31323b374d1b5b3c303b31323b376d", mouse_out)
+
+                clipboard_command = b"printf '\\033]52;c;aGVsbG8=\\007'; echo clipboard-write-\"\"ok\n"
+                framed.send(channel, 0, clipboard_command)
+                clipboard = framed.until_text(channel, b"clipboard-write-ok")
+                self.assertIn(b"\x1b]52;c;aGVsbG8=\x07", clipboard)
+
+                kitty_command = b"printf '\\033_Ga=T,f=32,i=7,s=1,v=1,c=1,r=1,q=2;/wAA/w==\\033\\\\'; echo image-live-\"\"ok\n"
+                framed.send(channel, 0, kitty_command)
+                live = framed.until_text(channel, b"image-live-ok")
+                self.assertIn(b"\x1b_Ga=T,f=32,i=7,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\", live)
+                replayed = framed.call("terminal.attach", {
+                    "terminal": "interactive", "observe": True, "cols": 80, "rows": 24,
+                })
+                replay = framed.until_text(replayed["channel"], b"image-live-ok")
+                self.assertIn(b"\x1b_Ga=t,f=32,i=7,s=1,v=1,q=2;/wAA/w==\x1b\\", replay)
+                self.assertIn(b"\x1b_Ga=p,i=7", replay)
 
                 event_channel = subscribed["channel"]
                 framed.call("terminal.label", {"terminal": unnamed_a["address"], "labels": {"test.event": "other"}})
@@ -415,7 +477,7 @@ class SmokeTest(unittest.TestCase):
                     self.assertIn("xterm-256color", remote_read.stdout.decode())
                     subprocess.run([stock, "server", "stop"], env=stock_env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-                print("PASS: Rex waiting, hc commands, stock-hc compatibility, stock machine mirroring, framed attach and input")
+                print("PASS: Rex waiting, hc commands, stock-hc compatibility, stock machine mirroring, framed input, mouse, resize, clipboard and Kitty graphics")
             finally:
                 if framed:
                     framed.close()

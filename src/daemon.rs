@@ -156,7 +156,10 @@ pub fn connect_core(
         })
         .or_else(|| std::env::home_dir().map(|p| p.join(".local/state/herdr-rex-bridge")))
         .context("set --state-dir")?;
-    std::fs::create_dir_all(&dir)?;
+    hc_paths::create_private_dir(&dir)?;
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot resolve state directory {}", dir.display()))?;
     let core = connect_when_rex_is_up(endpoint, dir.join(format!("{key:016x}.json")))?;
     let mut hello = core.hello.clone();
     hello["bridge_version"] = env!("CARGO_PKG_VERSION").into();

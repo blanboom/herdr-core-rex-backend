@@ -8,6 +8,7 @@
 
 use super::data::{DataClosed, DataConn, DataStop};
 use super::project::{self, Aliases, Bind, Pending, SpaceExtra, Step};
+use super::put;
 use super::stream::{Decoder, Piece};
 use super::transport::{Control, Endpoint, Event, RexError};
 use crate::hc::{self, Attached, Core, Kind, Link, RpcError, Stream};
@@ -1401,13 +1402,20 @@ impl Inner {
                 let Some(block) = p["block_id"].as_str() else {
                     return;
                 };
-                let mut s = self.lock();
-                if let Some(was) = s.terminals.remove(block) {
-                    let address = Self::address(&s, block);
-                    Self::emit_terminal(&mut s, "removed", &address, json!({ "_was": was }));
+                let removed = {
+                    let mut s = self.lock();
+                    let removed = s.terminals.remove(block).map(|was| {
+                        let address = Self::address(&s, block);
+                        Self::emit_terminal(&mut s, "removed", &address, json!({ "_was": was }));
+                        address
+                    });
+                    s.sessions.remove(block);
+                    s.placeholders.retain(|b| b != block);
+                    removed
+                };
+                if let Some(address) = removed {
+                    self.remove_put_files(&address);
                 }
-                s.sessions.remove(block);
-                s.placeholders.retain(|b| b != block);
             }
             "block_event" => {
                 let Some(block) = p["block_id"].as_str() else {
@@ -2080,6 +2088,7 @@ impl Inner {
         Self::emit_terminal(&mut s, "removed", &removed, json!({ "_was": record }));
         self.save(&s);
         drop(s);
+        self.remove_put_files(&removed);
         if let Some((session, block)) = backing {
             let _ = self.call(
                 "block.close",
@@ -2350,6 +2359,110 @@ impl Inner {
         }
         let timeout = Duration::from_secs_f64(p["timeout"].as_f64().unwrap_or(180.0));
         self.wait_for(address, p["output"].as_str(), None, timeout)
+    }
+
+    /// `terminal.put`: stock hc's file staging contract, on the machine that
+    /// owns the terminal. SSH machines receive the bytes through their already
+    /// authenticated SSH access; direct remote WebSocket endpoints have no
+    /// filesystem channel and are refused rather than returning a wrong path.
+    fn put(&self, p: &Value) -> Result<Value> {
+        let address = p["terminal"].as_str().unwrap_or_default();
+        let encoded = p["data"].as_str().unwrap_or_default();
+        if encoded.len() / 4 * 3 > put::MAX_BYTES + 3 {
+            return Err(rpc("invalid_params", "at most 8 MB per put"));
+        }
+        let bytes = put::decode(encoded)
+            .map_err(|e| rpc("invalid_params", format!("terminal.put: {e:#}")))?;
+        let terminal = {
+            let s = self.lock();
+            let Some(key) = Self::terminal_key(&s, address) else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            let Some(record) = s.terminals.get(&key) else {
+                return Err(rpc("not_found", format!("no terminal {address}")));
+            };
+            if record["state"] != "live" {
+                let shown = record["address"].as_str().unwrap_or(address);
+                return Err(rpc("finished", format!("{shown} has finished")));
+            }
+            record["address"].as_str().unwrap_or_default().to_owned()
+        };
+        if terminal.is_empty() {
+            return Err(rpc("not_found", format!("no terminal {address}")));
+        }
+        let name = p["name"].as_str().unwrap_or_default();
+        let path = if self.endpoint.origin.starts_with("ssh://") {
+            let filename = put::remote_name(name)
+                .map_err(|e| rpc("internal", format!("cannot name the remote file: {e:#}")))?;
+            super::transport::write_ssh_file(
+                &self.endpoint.origin,
+                &self.put_namespace(),
+                &terminal,
+                &filename,
+                &bytes,
+            )
+            .map_err(|e| {
+                rpc(
+                    "unavailable",
+                    format!("cannot write the file on the terminal's machine: {e:#}"),
+                )
+            })?
+        } else if self.endpoint.is_local() {
+            let root = self.files_root();
+            put::stage_local(&root, &terminal, name, &bytes)
+                .map_err(|e| rpc("internal", format!("cannot write the file: {e}")))?
+                .display()
+                .to_string()
+        } else {
+            return Err(rpc(
+                "unsupported",
+                "terminal.put needs a local Rex endpoint or an ssh:// machine; direct remote WebSocket endpoints cannot receive files",
+            ));
+        };
+        Ok(json!({ "path": path, "bytes": bytes.len() }))
+    }
+
+    fn put_namespace(&self) -> String {
+        put::namespace(&self.saved)
+    }
+
+    fn files_root(&self) -> std::path::PathBuf {
+        self.saved
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("files")
+            .join(self.put_namespace())
+    }
+
+    /// Removes staged files whose terminal record has gone. Cleanup is best
+    /// effort: losing the SSH connection must not keep Rex from closing blocks.
+    fn remove_put_files(&self, terminal: &str) {
+        if put::check_remote_parts(terminal, "file").is_err() {
+            return;
+        }
+        if self.endpoint.origin.starts_with("ssh://") {
+            // A stalled remote shell must not hold terminal removal or the Rex
+            // event pump hostage. Cleanup remains best effort in the background.
+            let origin = self.endpoint.origin.clone();
+            let namespace = self.put_namespace();
+            let terminal = terminal.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("hc-put-cleanup".into())
+                .spawn(move || {
+                    if let Err(error) =
+                        super::transport::remove_ssh_tree(&origin, &namespace, &terminal)
+                    {
+                        tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
+                    }
+                });
+        } else if self.endpoint.is_local() {
+            let dir = self.files_root().join(terminal);
+            if let Err(error) = std::fs::remove_dir_all(&dir)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("cannot remove uploaded files for {terminal}: {error}");
+            }
+        }
     }
 
     // ---- the layout document ----------------------------------------------
@@ -3218,7 +3331,7 @@ impl Link for RexLink {
                 server.label(&params)
             }
             "terminal.read" | "terminal.send" | "terminal.keys" | "terminal.interrupt"
-            | "terminal.wait" | "terminal.rm" => {
+            | "terminal.wait" | "terminal.rm" | "terminal.put" => {
                 let (server, local) = self.route(address)?;
                 let mut params = params.clone();
                 params["terminal"] = local.into();
@@ -3228,6 +3341,7 @@ impl Link for RexLink {
                     "terminal.keys" => server.keys(&params),
                     "terminal.interrupt" => server.interrupt(&params),
                     "terminal.wait" => server.wait_hc(&params),
+                    "terminal.put" => server.put(&params),
                     _ => server.rm(&params),
                 }
             }
