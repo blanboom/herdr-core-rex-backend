@@ -654,7 +654,12 @@ fn run_command(cli: &Cli) -> Result<i32> {
         // Apply this before the first endpoint probe: connect() otherwise starts
         // or validates the unrelated default session.
         // SAFETY: this process has not started worker threads yet.
-        unsafe { std::env::set_var("HC_SESSION", session) };
+        unsafe {
+            std::env::set_var("HC_SESSION", session);
+            // A terminal exports the socket of the session it belongs to. An
+            // explicit switch to another session must not silently reuse it.
+            std::env::remove_var("HC_SOCKET");
+        }
     }
 
     if let Cmd::ShellInit { shell } = cmd {
