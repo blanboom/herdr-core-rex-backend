@@ -278,6 +278,13 @@ class SmokeTest(unittest.TestCase):
                 hc_json("send", "interactive", "echo smoke-typed")
                 text = eventually(lambda: hc_json("read", "interactive")["text"] if "smoke-typed" in hc_json("read", "interactive")["text"] else None)
                 self.assertIn("smoke-typed", text)
+                hc_json("run", "--bg", "--name", "status-clear", "bash")
+                report = "python3 -c 'import sys;sys.stdout.write(\"\\x1b]7501;state=idle:app=smoke\\x1b\\\\\")'"
+                hc_json("send", "status-clear", report)
+                reported = eventually(lambda: (lambda t: t if t["status"] and t["status"].get("app") == "smoke" else None)(hc_json("get", "status-clear")))
+                self.assertEqual(reported["status"]["state"], "idle")
+                cleared = eventually(lambda: (lambda t: t if t["status"] is None and not t["records"] else None)(hc_json("get", "status-clear")))
+                self.assertIs(cleared["reported"], True)
                 upload = root / "pasted image.PNG"
                 payload = bytes([0x89, 80, 78, 71, 0, 1, 2, 3, 255])
                 upload.write_bytes(payload)

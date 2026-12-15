@@ -785,6 +785,10 @@ impl Inner {
                     facts.learn(&session, &block);
                 }
             })?;
+        let statuses = inner.clone();
+        std::thread::Builder::new()
+            .name("rex-status-shell".into())
+            .spawn(move || statuses.watch_status_shell())?;
         Ok(inner)
     }
 
@@ -1333,6 +1337,7 @@ impl Inner {
             Self::emit_status(&mut s, block);
         }
         if let Some(p) = &process {
+            let mut clear_status = false;
             {
                 let t = s.terminals.get_mut(block).unwrap();
                 if let Some(pid) = p.pointer("/child/pid") {
@@ -1344,8 +1349,12 @@ impl Inner {
                 if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
                     let fg = foreground(f, self.control.is_local());
                     t["foreground"] = fg.clone();
+                    clear_status = Self::reset_status_at_root_shell(t, self.control.is_local());
                     Self::emit_terminal(&mut s, "foreground", &address, fg);
                 }
+            }
+            if clear_status {
+                Self::emit_status(&mut s, block);
             }
             if p.get("child").is_none_or(|child| child.is_null())
                 && let Some(exit) = p.get("last_exit").filter(|exit| exit.is_object())
@@ -1426,6 +1435,34 @@ impl Inner {
         }
     }
 
+    /// Stock herdr-core clears 7501 facts once the terminal is back at its
+    /// root shell. Rex keeps the last report, so mirror that lifecycle here.
+    /// Only local processes have the full argv needed for stock's shell test.
+    fn reset_status_at_root_shell(t: &mut Value, local_os: bool) -> bool {
+        if !local_os || !cfg!(unix) || t["state"].as_str() != Some("live") {
+            return false;
+        }
+        let shell_pid = t["pid"].as_u64();
+        let fg = &t["foreground"];
+        if shell_pid.is_none() || fg["pid"].as_u64() != shell_pid || !shell_root(fg) {
+            return false;
+        }
+        let had = !t["status"].is_null()
+            || t["records"]
+                .as_object()
+                .is_some_and(|records| !records.is_empty());
+        if !had {
+            return false;
+        }
+        if t["status"]["state"].as_str() == Some("working") {
+            t["turn"] = (t["turn"].as_u64().unwrap_or(0) + 1).into();
+        }
+        t["status"] = Value::Null;
+        t["records"] = json!({});
+        t["status_ms"] = now_ms().into();
+        true
+    }
+
     fn emit_status(s: &mut State, block: &str) {
         let address = Self::address(s, block);
         let Some(t) = s.terminals.get(block) else {
@@ -1446,6 +1483,68 @@ impl Inner {
             json!({ "status": status, "records": records, "reported": reported, "status_ms": status_ms }),
         );
         Self::emit_terminal(s, "turn", &address, json!({ "turn": turn, "state": state }));
+    }
+
+    /// Stock herdr-core polls foreground processes directly. Rex can miss a
+    /// fast shell→program→shell transition as a change event, so terminals
+    /// with live 7501 facts are reconciled from Rex's current process facts.
+    fn watch_status_shell(self: Arc<Self>) {
+        while !self.control.is_lost() {
+            std::thread::sleep(Duration::from_millis(500));
+            let watched: Vec<(String, String)> = {
+                let s = self.lock();
+                s.terminals
+                    .iter()
+                    .filter(|(_, t)| {
+                        t["state"].as_str() == Some("live")
+                            && (!t["status"].is_null()
+                                || t["records"]
+                                    .as_object()
+                                    .is_some_and(|records| !records.is_empty()))
+                    })
+                    .filter_map(|(block, _)| {
+                        s.sessions
+                            .get(block)
+                            .map(|session| (session.clone(), block.clone()))
+                    })
+                    .collect()
+            };
+            for (session, block) in watched {
+                let Ok(process) = self.terminal(&session, &block, "process", json!({})) else {
+                    continue;
+                };
+                let mut s = self.lock();
+                if !s.terminals.contains_key(&block) {
+                    continue;
+                }
+                let address = Self::address(&s, &block);
+                let mut clear_status = false;
+                let mut foreground_changed = None;
+                {
+                    let t = s.terminals.get_mut(&block).unwrap();
+                    if let Some(pid) = process.pointer("/child/pid") {
+                        t["pid"] = pid.clone();
+                    }
+                    if let Some(cwd) = process.pointer("/child/cwd").and_then(Value::as_str) {
+                        t["cwd"] = cwd.into();
+                    }
+                    if let Some(f) = process.get("foreground").filter(|f| f.is_object()) {
+                        let fg = foreground(f, self.control.is_local());
+                        if t["foreground"] != fg {
+                            foreground_changed = Some(fg.clone());
+                        }
+                        t["foreground"] = fg;
+                        clear_status = Self::reset_status_at_root_shell(t, self.control.is_local());
+                    }
+                }
+                if clear_status {
+                    Self::emit_status(&mut s, &block);
+                }
+                if let Some(fg) = foreground_changed {
+                    Self::emit_terminal(&mut s, "foreground", &address, fg);
+                }
+            }
+        }
     }
 
     // ---- events ------------------------------------------------------------
@@ -1576,7 +1675,14 @@ impl Inner {
                     .get("foreground")
                     .filter(|f| f.is_object())
                     .map_or(Value::Null, |f| foreground(f, self.control.is_local()));
-                s.terminals.get_mut(block).unwrap()["foreground"] = fg.clone();
+                let clear_status = {
+                    let t = s.terminals.get_mut(block).unwrap();
+                    t["foreground"] = fg.clone();
+                    Self::reset_status_at_root_shell(t, self.control.is_local())
+                };
+                if clear_status {
+                    Self::emit_status(&mut s, block);
+                }
                 Self::emit_terminal(&mut s, "foreground", &address, fg);
             }
             "size_changed" => {
@@ -3454,6 +3560,48 @@ fn foreground(f: &Value, local_os: bool) -> Value {
     json!({ "pid": f["pid"], "name": name, "argv": argv, "cwd": cwd })
 }
 
+/// Whether a foreground process is the terminal's own interactive shell.
+/// Mirrors stock herdr-core: command wrappers are not shell roots because
+/// their foreground group can still belong to the program they launched.
+fn shell_root(fg: &Value) -> bool {
+    let argv: Vec<&str> = fg["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if argv.iter().skip(1).any(|arg| {
+        (!arg.starts_with('-') && !arg.starts_with('+'))
+            || matches!(arg.split('=').next(), Some("--command" | "--commands"))
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|c| c == 'c'))
+    }) {
+        return false;
+    }
+    let program = fg["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .or_else(|| argv.first().copied())
+        .unwrap_or_default();
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        base,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "nu"
+            | "dash"
+            | "ksh"
+            | "tcsh"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+    )
+}
+
 impl Link for RexLink {
     fn call_timeout(&self, method: &str, params: Value, _timeout: Duration) -> Result<Value> {
         let address = params["terminal"].as_str().unwrap_or_default();
@@ -3846,5 +3994,67 @@ mod tests {
         };
         let event = json!({ "type": "doc", "data": { "name": "herdr-app" } });
         assert!(filter.matches_event(&event));
+    }
+
+    #[test]
+    fn shell_root_matches_stock_rules() {
+        assert!(shell_root(&json!({"name":"bash","argv":["-bash"]})));
+        assert!(shell_root(&json!({"name":"zsh","argv":["zsh","--login"]})));
+        assert!(shell_root(&json!({"name":"fish","argv":["fish","-i"]})));
+        assert!(!shell_root(
+            &json!({"name":"bash","argv":["bash","-c","claude"]})
+        ));
+        assert!(!shell_root(
+            &json!({"name":"bash","argv":["bash","--command","claude"]})
+        ));
+        assert!(!shell_root(
+            &json!({"name":"bash","argv":["bash","script.sh"]})
+        ));
+    }
+
+    #[test]
+    fn returning_to_the_root_shell_clears_status_facts() {
+        let mut terminal = json!({
+            "state": "live",
+            "pid": 42,
+            "foreground": {"pid": 42, "name": "bash", "argv": ["-bash"]},
+            "status": {"state":"idle","app":"claude"},
+            "records": {"sub":{"state":"done"}},
+            "turn": 3,
+            "status_ms": null,
+        });
+        assert!(Inner::reset_status_at_root_shell(&mut terminal, true));
+        assert!(terminal["status"].is_null());
+        assert_eq!(terminal["records"], json!({}));
+        assert!(terminal["status_ms"].is_u64());
+        assert_eq!(terminal["turn"], json!(3));
+    }
+
+    #[test]
+    fn shell_command_wrappers_do_not_clear_status_facts() {
+        let mut terminal = json!({
+            "state": "live",
+            "pid": 42,
+            "foreground": {"pid": 42, "name": "bash", "argv": ["bash", "-c", "claude"]},
+            "status": {"state":"idle","app":"claude"},
+            "records": {},
+            "turn": 0,
+        });
+        assert!(!Inner::reset_status_at_root_shell(&mut terminal, true));
+        assert_eq!(terminal["status"]["app"], json!("claude"));
+    }
+
+    #[test]
+    fn working_status_ending_at_shell_counts_a_turn() {
+        let mut terminal = json!({
+            "state": "live",
+            "pid": 42,
+            "foreground": {"pid": 42, "name": "zsh", "argv": ["zsh"]},
+            "status": {"state":"working","app":"claude"},
+            "records": {},
+            "turn": 4,
+        });
+        assert!(Inner::reset_status_at_root_shell(&mut terminal, true));
+        assert_eq!(terminal["turn"], json!(5));
     }
 }
