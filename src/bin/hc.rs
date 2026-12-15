@@ -1424,7 +1424,10 @@ fn main() {
     match run_command(&cli) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            let json_error = cli.json || !std::io::stdout().is_terminal();
+            // `hc env` is evaluated by shell hooks: failure must produce no
+            // stdout, or a JSON error document would itself be evaluated.
+            let json_error = (cli.json || !std::io::stdout().is_terminal())
+                && !matches!(cli.cmd, Some(Cmd::Env(_)));
             if json_error {
                 let value = error
                     .downcast_ref::<RpcFailure>()
