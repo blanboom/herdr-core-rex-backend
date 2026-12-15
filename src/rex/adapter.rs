@@ -1655,7 +1655,7 @@ impl Inner {
     // ---- terminals ---------------------------------------------------------
 
     /// Environment herdr-core programs rely on, layered over Rex's shell defaults.
-    fn terminal_env(mut options: Value, address: &str) -> Value {
+    fn terminal_env(mut options: Value, address: &str, export_hc_socket: bool) -> Value {
         if !options["env"].is_object() {
             options["env"] = json!({});
         }
@@ -1677,10 +1677,12 @@ impl Inner {
                     "HC_TERMINAL_SOCKET".into(),
                     paths.socket.display().to_string().into(),
                 );
-                env.insert(
-                    "HC_SOCKET".into(),
-                    paths.socket.display().to_string().into(),
-                );
+                if export_hc_socket {
+                    env.insert(
+                        "HC_SOCKET".into(),
+                        paths.socket.display().to_string().into(),
+                    );
+                }
                 env.insert("HC_SESSION".into(), paths.session.into());
             }
             if let Some(cwd) = cwd {
@@ -1781,7 +1783,7 @@ impl Inner {
             self.attach_session(&id);
             id
         };
-        let options = Self::terminal_env(spec.options, &env_address);
+        let options = Self::terminal_env(spec.options, &env_address, self.endpoint.is_local());
         let made = self
             .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": options, "label": spec.label }))
             .map_err(|e| translate("session.new_block", &e))?;
@@ -1919,7 +1921,7 @@ impl Inner {
         s.next_pending += 1;
         let address = terminal_address(s.next_pending);
         let env_address = Self::qualified(&s, &address);
-        let options = Self::terminal_env(options, &env_address);
+        let options = Self::terminal_env(options, &env_address, self.endpoint.is_local());
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
         let mut record = Self::fresh_record(
             &address,
