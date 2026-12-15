@@ -1136,7 +1136,7 @@ impl Inner {
     /// stays authoritative, and only herdr-core's t-shaped ids are accepted.
     fn identity_hints(&self, session: &str, listed: &[Value]) -> HashMap<String, String> {
         let mut hints = HashMap::new();
-        if !self.endpoint.is_local() {
+        if !self.control.is_local() {
             return hints;
         }
         for b in listed {
@@ -1342,7 +1342,7 @@ impl Inner {
                     t["cwd"] = cwd.into();
                 }
                 if let Some(f) = p.get("foreground").filter(|f| f.is_object()) {
-                    let fg = foreground(f, self.endpoint.is_local());
+                    let fg = foreground(f, self.control.is_local());
                     t["foreground"] = fg.clone();
                     Self::emit_terminal(&mut s, "foreground", &address, fg);
                 }
@@ -1575,7 +1575,7 @@ impl Inner {
                 let fg = p
                     .get("foreground")
                     .filter(|f| f.is_object())
-                    .map_or(Value::Null, |f| foreground(f, self.endpoint.is_local()));
+                    .map_or(Value::Null, |f| foreground(f, self.control.is_local()));
                 s.terminals.get_mut(block).unwrap()["foreground"] = fg.clone();
                 Self::emit_terminal(&mut s, "foreground", &address, fg);
             }
@@ -1783,7 +1783,7 @@ impl Inner {
             self.attach_session(&id);
             id
         };
-        let options = Self::terminal_env(spec.options, &env_address, self.endpoint.is_local());
+        let options = Self::terminal_env(spec.options, &env_address, self.control.is_local());
         let made = self
             .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": options, "label": spec.label }))
             .map_err(|e| translate("session.new_block", &e))?;
@@ -1847,7 +1847,7 @@ impl Inner {
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect();
         let explicit_cwd = p["cwd"].as_str().unwrap_or_default();
-        let cwd = if explicit_cwd.is_empty() && self.endpoint.is_local() {
+        let cwd = if explicit_cwd.is_empty() && self.control.is_local() {
             std::env::current_dir()
                 .ok()
                 .map(|path| path.display().to_string())
@@ -1921,7 +1921,7 @@ impl Inner {
         s.next_pending += 1;
         let address = terminal_address(s.next_pending);
         let env_address = Self::qualified(&s, &address);
-        let options = Self::terminal_env(options, &env_address, self.endpoint.is_local());
+        let options = Self::terminal_env(options, &env_address, self.control.is_local());
         let record_name = explicit_name.map_or(Value::Null, |name| json!(name));
         let mut record = Self::fresh_record(
             &address,
@@ -2582,7 +2582,7 @@ impl Inner {
                     format!("cannot write the file on the terminal's machine: {e:#}"),
                 )
             })?
-        } else if self.endpoint.is_local() {
+        } else if self.control.is_local() {
             let root = self.files_root();
             put::stage_local(&root, &terminal, name, &bytes)
                 .map_err(|e| rpc("internal", format!("cannot write the file: {e}")))?
@@ -2630,7 +2630,7 @@ impl Inner {
                         tracing::warn!("cannot remove uploaded files for {terminal}: {error:#}");
                     }
                 });
-        } else if self.endpoint.is_local() {
+        } else if self.control.is_local() {
             let dir = self.files_root().join(terminal);
             if let Err(error) = std::fs::remove_dir_all(&dir)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -3596,6 +3596,7 @@ impl Link for RexLink {
                     "backend": "rex",
                     "rex_version": rex_version,
                     "endpoint": self.home.endpoint.origin,
+                    "rex_local": self.home.control.is_local(),
                 }))
             }
             other => Err(rpc(

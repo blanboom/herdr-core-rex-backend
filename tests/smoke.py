@@ -143,6 +143,7 @@ class SmokeTest(unittest.TestCase):
                 status = json.loads(waiting_out)
                 self.assertEqual(status["backend"], "rex")
                 self.assertEqual(status["endpoint"], endpoint)
+                self.assertIs(status["rex_local"], True)
                 bridge_pid = status["pid"]
 
                 native_out = subprocess.run(

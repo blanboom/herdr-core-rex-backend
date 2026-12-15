@@ -12,10 +12,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_typ
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
-    UdpSocket,
-};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -56,92 +53,16 @@ pub struct Endpoint {
     pub origin: String,
 }
 
-fn local_ip(ip: IpAddr) -> bool {
-    if ip.is_loopback() {
-        return true;
-    }
-    let bind = match ip {
-        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-    };
-    let Ok(socket) = UdpSocket::bind(bind) else {
-        return false;
-    };
-    // Connecting a UDP socket only asks the operating system for its route and
-    // source address; no packet is sent. A local destination uses itself as
-    // that source, while a remote destination uses the outward interface.
-    socket
-        .connect(SocketAddr::new(ip, 9))
-        .and_then(|()| socket.local_addr())
-        .is_ok_and(|local| local.ip() == ip)
-}
-
-fn local_domain(name: &str, port: u16) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(150);
-    resolve(name, port, deadline)
-        .map(|addresses| {
-            // connect_tcp tries addresses in resolver order. Before a real
-            // connection exists, the first connectable-looking address is the
-            // best available prediction; once connected, note_tcp_locality
-            // records the address the OS actually chose.
-            addresses
-                .first()
-                .is_some_and(|address| local_ip(address.ip()))
-        })
-        .unwrap_or(false)
-}
-
-static TCP_LOCALITY: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-
-fn tcp_locality() -> &'static Mutex<HashMap<String, bool>> {
-    TCP_LOCALITY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn note_tcp_locality(origin: &str, tcp: &TcpStream) {
-    let local = match (tcp.local_addr(), tcp.peer_addr()) {
-        (Ok(local), Ok(peer)) => local.ip() == peer.ip(),
+fn tcp_pair_is_local(tcp: &TcpStream) -> bool {
+    match (tcp.local_addr(), tcp.peer_addr()) {
+        (Ok(local), Ok(peer)) => {
+            local.ip() == peer.ip() || (local.ip().is_loopback() && peer.ip().is_loopback())
+        }
         _ => false,
-    };
-    tcp_locality()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(origin.to_owned(), local);
-}
-
-fn connected_tcp_locality(origin: &str) -> Option<bool> {
-    tcp_locality()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(origin)
-        .copied()
+    }
 }
 
 impl Endpoint {
-    pub fn is_local(&self) -> bool {
-        if self.origin.starts_with("unix://") || self.origin.starts_with("npipe://") {
-            return true;
-        }
-        if !self.origin.starts_with("ws://") && !self.origin.starts_with("wss://") {
-            return false;
-        }
-        if let Some(local) = connected_tcp_locality(&self.origin) {
-            return local;
-        }
-        Url::parse(&self.origin)
-            .ok()
-            .and_then(|url| {
-                let port = url.port_or_known_default()?;
-                url.host().map(|host| match host {
-                    Host::Domain(domain) => {
-                        domain.eq_ignore_ascii_case("localhost") || local_domain(domain, port)
-                    }
-                    Host::Ipv4(ip) => local_ip(IpAddr::V4(ip)),
-                    Host::Ipv6(ip) => local_ip(IpAddr::V6(ip)),
-                })
-            })
-            .unwrap_or(false)
-    }
-
     /// `configured` (settings.json `rex_server`: a socket path or origin), else
     /// `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock`
     /// (`/run/user/<uid>/rex/server.sock` without it). An empty value counts as
@@ -321,7 +242,6 @@ impl Endpoint {
             Host::Domain(name) => resolve(name, port, deadline)?,
         };
         let tcp = connect_tcp(addresses, deadline)?;
-        note_tcp_locality(&self.origin, &tcp);
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(remaining(deadline)?))?;
         tcp.set_write_timeout(Some(remaining(deadline)?))?;
@@ -881,6 +801,21 @@ pub(crate) enum RexStream {
 }
 
 impl RexStream {
+    /// Whether this transport's terminal processes run on this machine.
+    fn local_endpoint(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            RexStream::Unix(_) => true,
+            RexStream::Tcp(tcp) => tcp_pair_is_local(tcp),
+            RexStream::Tls(tls) => tcp_pair_is_local(&tls.sock),
+            // SSH may use a local TCP connection to the ssh client, but the
+            // terminal processes belong to the remote host by definition.
+            RexStream::Ssh(_) => false,
+            #[cfg(windows)]
+            RexStream::Pipe(_) => true,
+        }
+    }
+
     fn tcp(&self) -> Option<&TcpStream> {
         match self {
             #[cfg(unix)]
@@ -1090,6 +1025,7 @@ struct Routes {
 }
 
 pub struct Control {
+    local: bool,
     routes: Arc<Mutex<Routes>>,
     next_id: AtomicU64,
     /// Requests for the IO thread. Dropping it (`close`, or with `Control`)
@@ -1101,6 +1037,11 @@ pub struct Control {
 }
 
 impl Control {
+    /// Whether this control connection's terminal processes run on this machine.
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
     /// Opens the connection and says hello as `client_label` (API revision 7).
     pub fn connect(endpoint: &Endpoint, client_label: &str) -> Result<Arc<Control>> {
         Control::connect_resuming(endpoint, client_label, None)
@@ -1136,6 +1077,7 @@ impl Control {
         socket.get_ref().set_read_timeout(None)?;
         socket.get_ref().set_write_timeout(None)?;
         socket.get_ref().set_nonblocking(true)?;
+        let local = socket.get_ref().local_endpoint();
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (outgoing, requests) = mpsc::channel::<String>();
@@ -1158,6 +1100,7 @@ impl Control {
                 }
             })?;
         Ok(Arc::new(Control {
+            local,
             routes,
             next_id: AtomicU64::new(1),
             outgoing: Mutex::new(Some(outgoing)),
@@ -1570,60 +1513,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn loopback_websockets_count_as_local() {
-        for (origin, local) in [
-            ("unix:///tmp/rex.sock", true),
-            ("npipe:////./pipe/rex-test", true),
-            ("ws://localhost:1234", true),
-            ("ws://127.0.0.1:42", true),
-            ("wss://[::1]:456", true),
-            ("wss://rex.example", false),
-            ("ssh://example.com", false),
-            ("ssh://alice@localhost", false),
-        ] {
-            assert_eq!(
-                Endpoint::parse(origin).unwrap().is_local(),
-                local,
-                "{origin}"
-            );
-        }
-    }
-
-    #[test]
-    fn interface_websockets_count_as_local() {
-        let outward = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .and_then(|socket| {
-                socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80))?;
-                socket.local_addr()
-            })
-            .ok()
-            .map(|address| address.ip())
-            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
-        if let Some(ip) = outward {
-            let origin = format!("ws://{ip}:1234");
-            assert!(Endpoint::parse(&origin).unwrap().is_local(), "{origin}");
-        }
-        assert!(!Endpoint::parse("ws://8.8.8.8:1234").unwrap().is_local());
-    }
-
-    #[test]
-    fn connected_tcp_locality_overrides_name_prediction() {
-        let origin = "ws://connected-override.invalid:1234";
-        let endpoint = Endpoint::parse(origin).unwrap();
-        tcp_locality()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(origin.to_owned(), true);
-        assert!(endpoint.is_local());
-        tcp_locality()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(origin.to_owned(), false);
-        assert!(!endpoint.is_local());
-        tcp_locality()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(origin);
+    fn loopback_alias_tcp_pairs_count_as_local() {
+        let Ok(listener) = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)) else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let Ok(client) = TcpStream::connect(address) else {
+            return;
+        };
+        assert!(tcp_pair_is_local(&client));
     }
 
     #[test]

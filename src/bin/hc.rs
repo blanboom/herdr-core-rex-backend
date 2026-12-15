@@ -455,6 +455,7 @@ fn error_json(kind: &str, message: impl Into<String>) -> anyhow::Error {
 struct Rpc {
     stream: ipc::Stream,
     next_id: u64,
+    status: Value,
 }
 
 impl Rpc {
@@ -480,7 +481,11 @@ impl Rpc {
 }
 
 fn validate(stream: ipc::Stream) -> Result<Rpc> {
-    let mut rpc = Rpc { stream, next_id: 0 };
+    let mut rpc = Rpc {
+        stream,
+        next_id: 0,
+        status: Value::Null,
+    };
     let status = rpc.call("server.status", json!({}))?;
     if status["backend"] != "rex" {
         bail!(
@@ -488,6 +493,7 @@ fn validate(stream: ipc::Stream) -> Result<Rpc> {
             hc_paths::from_env()?.socket.display()
         );
     }
+    rpc.status = status;
     Ok(rpc)
 }
 
@@ -714,9 +720,7 @@ fn run_command(cli: &Cli) -> Result<i32> {
             println!("{}", env_script(args.shell, &values));
         }
         Cmd::Run(args) => {
-            let home_is_local = Endpoint::discover(None)
-                .map(|endpoint| endpoint.is_local())
-                .unwrap_or(true);
+            let home_is_local = rpc.status["rex_local"].as_bool().unwrap_or(true);
             let cwd = if args.on.is_none() && home_is_local {
                 from_here(&args.cwd)
             } else {
