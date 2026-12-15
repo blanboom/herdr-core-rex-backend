@@ -198,6 +198,14 @@ The smoke test uses isolated `HC_SESSION`, XDG, `HC_SOCKET`, and
 `REX_RUNTIME_DIR` values. It does not touch a person's real Herdr, core, Rex, or
 running terminals.
 
+## Release
+
+Push a `v*` tag whose version matches `version` in `Cargo.toml`. The release
+action builds `hc` for Linux x86_64/aarch64 (static musl), macOS arm64/x86_64,
+and Windows x86_64, then attaches the binaries and `SHA256SUMS` to a GitHub
+Release. The same workflow can be started manually to validate the build matrix
+without publishing.
+
 ## Legacy sidebar package
 
 `RECIPE.md`, `mods/`, `layouts/`, and the preview image document the earlier
