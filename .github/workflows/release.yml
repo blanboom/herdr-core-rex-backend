@@ -1,0 +1,96 @@
+name: release
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: hc-linux-x86_64
+            bin: hc
+            strip: yes
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: hc-windows-x86_64.exe
+            bin: hc.exe
+            strip: no
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: hc-macos-aarch64
+            bin: hc
+            strip: yes
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: hc-macos-x86_64
+            bin: hc
+            strip: yes
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin hc
+      - name: package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          if [ "${{ matrix.strip }}" = yes ]; then strip "dist/${{ matrix.asset }}"; fi
+          ls -lh "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: hc-*
+          merge-multiple: true
+          path: dist
+      - name: checksums
+        shell: bash
+        run: |
+          cd dist
+          chmod +x hc-linux-x86_64 hc-macos-*
+          sha256sum hc-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: gh release create "$TAG" dist/* --title "herdr-core Rex backend $TAG" --generate-notes --verify-tag
