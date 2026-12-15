@@ -135,13 +135,15 @@ were current when it was generated, so a Rex-native shell resolves the same
 bridge-owned identity even when it did not inherit `HC_SESSION` or `HC_SOCKET`:
 
 ```sh
-if [ -n "${REX_BLOCK-}" ] && [ "${HC_REX_BLOCK-}" != "$REX_BLOCK" ]; then
+if [ -n "${REX_BLOCK-}" ] && [ "${HC_REX_BLOCK-}" != "$REX_BLOCK" ] && [ -z "${HC_TERMINAL_ID-}" ]; then
   eval "$(hc env --shell sh --session 'default' --socket '/run/user/1000/herdr-core/default.sock' 2>/dev/null)"
 fi
 ```
 
 This is not agent-specific: it gives every Rex-native shell the same standard
-`HC_TERMINAL_*` contract as stock herdr-core. Terminals that were already
+`HC_TERMINAL_*` contract as stock herdr-core. The hook only fills a missing
+`HC_TERMINAL_ID`, so it does not replace the launch session/socket of terminals
+already created through `hc run`. Terminals that were already
 running before the hook was installed cannot be rewritten by the OS; new or
 restarted terminals get the variables. Commands started with Rex's `--shell=none`
 never run shell startup files, so Rex itself would need a default-environment

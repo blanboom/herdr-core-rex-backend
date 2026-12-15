@@ -173,6 +173,7 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("hc env --shell zsh", zsh_hook.stdout.decode())
                 self.assertIn("--session", zsh_hook.stdout.decode())
                 self.assertIn("--socket", zsh_hook.stdout.decode())
+                self.assertIn("HC_TERMINAL_ID", zsh_hook.stdout.decode())
                 env_command = "hc env --shell sh --session {} --socket {}".format(
                     shlex.quote(env["HC_SESSION"]), shlex.quote(env["HC_SOCKET"]))
                 hc_json("send", native_address,

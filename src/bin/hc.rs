@@ -235,12 +235,12 @@ fn shell_init(shell: ShellKind, session: &str, socket: &std::path::Path) -> Stri
     );
     match shell {
         ShellKind::Sh | ShellKind::Bash | ShellKind::Zsh => format!(
-            r#"if [ -n "${{REX_BLOCK-}}" ] && [ "${{HC_REX_BLOCK-}}" != "$REX_BLOCK" ]; then
+            r#"if [ -n "${{REX_BLOCK-}}" ] && [ "${{HC_REX_BLOCK-}}" != "$REX_BLOCK" ] && [ -z "${{HC_TERMINAL_ID-}}" ]; then
   eval "$({command} 2>/dev/null)"
 fi"#
         ),
         ShellKind::Fish => format!(
-            r#"if test -n "$REX_BLOCK"; and test "$HC_REX_BLOCK" != "$REX_BLOCK"
+            r#"if test -n "$REX_BLOCK"; and test "$HC_REX_BLOCK" != "$REX_BLOCK"; and test -z "$HC_TERMINAL_ID"
     {command} 2>/dev/null | source
 end"#
         ),
@@ -251,7 +251,7 @@ end"#
                 powershell_quote(&socket.display().to_string())
             );
             format!(
-                "if ($env:REX_BLOCK -and $env:HC_REX_BLOCK -ne $env:REX_BLOCK) {{\n  {command} 2>$null | Invoke-Expression\n}}"
+                "if ($env:REX_BLOCK -and $env:HC_REX_BLOCK -ne $env:REX_BLOCK -and -not $env:HC_TERMINAL_ID) {{\n  {command} 2>$null | Invoke-Expression\n}}"
             )
         }
     }
