@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use herdr_rex_bridge::{daemon, hc_paths, ipc, rex::transport::Endpoint};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -134,6 +134,13 @@ enum Cmd {
     Templates,
     /// Every API method with its JSON Schema, for app builders.
     Schema,
+    /// Print HC_TERMINAL_* assignments for the Rex terminal this shell is in.
+    Env(EnvArgs),
+    /// Print the shell hook that gives Rex-native terminals HC_TERMINAL_*.
+    ShellInit {
+        #[arg(value_enum)]
+        shell: ShellKind,
+    },
     /// Speak the protocol over stdin/stdout (`ssh box hc connect`).
     Connect {
         /// The hc session to reach, like HC_SESSION.
@@ -163,6 +170,91 @@ enum Cmd {
     /// Internal: run the endpoint service. Not a user command.
     #[command(hide = true, name = "__serve-rex")]
     ServeRex,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ShellKind {
+    Sh,
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
+#[derive(Args)]
+struct EnvArgs {
+    /// Shell syntax to print (default: sh-compatible).
+    #[arg(long, value_enum, default_value_t = ShellKind::Sh)]
+    shell: ShellKind,
+    /// Rex block id; default is REX_BLOCK.
+    #[arg(long, value_name = "BLOCK")]
+    rex_block: Option<String>,
+    /// herdr-core session to resolve against (default: HC_SESSION/default).
+    #[arg(long, value_name = "SESSION")]
+    session: Option<String>,
+    /// herdr-core socket to resolve against (default: normal hc discovery).
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+}
+
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn env_script(shell: ShellKind, values: &[(&str, String)]) -> String {
+    values
+        .iter()
+        .map(|(key, value)| match shell {
+            ShellKind::Sh | ShellKind::Bash | ShellKind::Zsh => {
+                format!("export {key}={};", sh_quote(value))
+            }
+            ShellKind::Fish => format!("set -gx {key} {};", sh_quote(value)),
+            ShellKind::Powershell => format!("$env:{key} = {};", powershell_quote(value)),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn shell_init(shell: ShellKind, session: &str, socket: &std::path::Path) -> String {
+    let shell_name = match shell {
+        ShellKind::Sh => "sh",
+        ShellKind::Bash => "bash",
+        ShellKind::Zsh => "zsh",
+        ShellKind::Fish => "fish",
+        ShellKind::Powershell => "powershell",
+    };
+    let command = format!(
+        "hc env --shell {} --session {} --socket {}",
+        shell_name,
+        sh_quote(session),
+        sh_quote(&socket.display().to_string())
+    );
+    match shell {
+        ShellKind::Sh | ShellKind::Bash | ShellKind::Zsh => format!(
+            r#"if [ -n "${{REX_BLOCK-}}" ] && [ "${{HC_REX_BLOCK-}}" != "$REX_BLOCK" ]; then
+  eval "$({command} 2>/dev/null)"
+fi"#
+        ),
+        ShellKind::Fish => format!(
+            r#"if test -n "$REX_BLOCK"; and test "$HC_REX_BLOCK" != "$REX_BLOCK"
+    {command} 2>/dev/null | source
+end"#
+        ),
+        ShellKind::Powershell => {
+            let command = format!(
+                "hc env --shell powershell --session {} --socket {}",
+                powershell_quote(session),
+                powershell_quote(&socket.display().to_string())
+            );
+            format!(
+                "if ($env:REX_BLOCK -and $env:HC_REX_BLOCK -ne $env:REX_BLOCK) {{\n  {command} 2>$null | Invoke-Expression\n}}"
+            )
+        }
+    }
 }
 
 #[derive(Args)]
@@ -544,10 +636,52 @@ fn run_command(cli: &Cli) -> Result<i32> {
         unsafe { std::env::set_var("HC_SESSION", session) };
     }
 
+    if let Cmd::ShellInit { shell } = cmd {
+        let paths = hc_paths::from_env()?;
+        println!("{}", shell_init(*shell, &paths.session, &paths.socket));
+        return Ok(0);
+    }
+    if let Cmd::Env(args) = cmd {
+        if let Some(session) = &args.session {
+            unsafe { std::env::set_var("HC_SESSION", session) };
+        }
+        if let Some(socket) = &args.socket {
+            unsafe { std::env::set_var("HC_SOCKET", socket) };
+        }
+        let block = args
+            .rex_block
+            .clone()
+            .or_else(|| std::env::var("REX_BLOCK").ok())
+            .unwrap_or_default();
+        if block.is_empty() {
+            bail!("hc env needs REX_BLOCK or --rex-block");
+        }
+    }
+
     let json_out = cli.json || !std::io::stdout().is_terminal();
     let mut rpc = connect()?;
     match cmd {
         Cmd::ServeRex => unreachable!(),
+        Cmd::ShellInit { .. } => unreachable!(),
+        Cmd::Env(args) => {
+            let block = args
+                .rex_block
+                .clone()
+                .or_else(|| std::env::var("REX_BLOCK").ok())
+                .unwrap_or_default();
+            let result = rpc.call("rex.resolve_terminal", json!({ "block": block }))?;
+            let paths = hc_paths::from_env()?;
+            let values = [
+                ("HC_SESSION", paths.session.clone()),
+                (
+                    "HC_TERMINAL_ID",
+                    result["address"].as_str().unwrap_or_default().to_owned(),
+                ),
+                ("HC_TERMINAL_SOCKET", paths.socket.display().to_string()),
+                ("HC_REX_BLOCK", block),
+            ];
+            println!("{}", env_script(args.shell, &values));
+        }
         Cmd::Run(args) => {
             let home_is_local = Endpoint::discover(None)
                 .map(|endpoint| endpoint.is_local())

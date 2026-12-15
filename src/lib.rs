@@ -7,6 +7,7 @@ pub mod layout;
 pub mod mod_panes;
 #[cfg(test)]
 mod model;
+pub mod procinfo;
 pub mod rex;
 pub mod screen;
 pub mod wire;
