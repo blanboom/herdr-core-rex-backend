@@ -82,16 +82,14 @@ fn main() {
     // libclang without a full clang install lacks its builtin headers; Zig ships the same ones.
     let zig_env = Command::new(&zig).arg("env").output().expect("zig env");
     let zig_env = String::from_utf8_lossy(&zig_env.stdout);
-    let zig_exe = zig_env
+    // lib_dir is authoritative: Zig installations can put the executable and
+    // headers in different prefix trees. Zig may print it relative to the
+    // build script's working directory, which is also where clang resolves it.
+    let zig_lib = zig_env
         .lines()
-        .find_map(|l| l.trim().strip_prefix(".zig_exe = \""))
+        .find_map(|l| l.trim().strip_prefix(".lib_dir = \""))
         .and_then(|l| l.strip_suffix("\","))
-        .expect("zig env has no zig_exe");
-    let zig_lib = PathBuf::from(zig_exe)
-        .parent()
-        .expect("zig executable has no parent")
-        .join("lib");
-    let zig_lib = zig_lib.display();
+        .expect("zig env has no lib_dir");
 
     let target = std::env::var("TARGET").unwrap();
     let include = src.join("include");
