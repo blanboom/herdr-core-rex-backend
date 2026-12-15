@@ -165,6 +165,7 @@ class SmokeTest(unittest.TestCase):
                 self.assertEqual(exported["HC_TERMINAL_ID"], native_address)
                 self.assertEqual(exported["HC_REX_BLOCK"], native_block)
                 self.assertEqual(exported["HC_TERMINAL_SOCKET"], env["HC_SOCKET"])
+                self.assertEqual(exported["HC_SOCKET"], env["HC_SOCKET"])
                 self.assertEqual(exported["HC_SESSION"], env["HC_SESSION"])
                 zsh_hook = subprocess.run(
                     [str(HC), "shell-init", "zsh"], env=env, capture_output=True, timeout=10)

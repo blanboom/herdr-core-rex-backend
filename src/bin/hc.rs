@@ -673,6 +673,7 @@ fn run_command(cli: &Cli) -> Result<i32> {
             let paths = hc_paths::from_env()?;
             let values = [
                 ("HC_SESSION", paths.session.clone()),
+                ("HC_SOCKET", paths.socket.display().to_string()),
                 (
                     "HC_TERMINAL_ID",
                     result["address"].as_str().unwrap_or_default().to_owned(),

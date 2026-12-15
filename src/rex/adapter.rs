@@ -1677,6 +1677,10 @@ impl Inner {
                     "HC_TERMINAL_SOCKET".into(),
                     paths.socket.display().to_string().into(),
                 );
+                env.insert(
+                    "HC_SOCKET".into(),
+                    paths.socket.display().to_string().into(),
+                );
                 env.insert("HC_SESSION".into(), paths.session.into());
             }
             if let Some(cwd) = cwd {
