@@ -2,8 +2,15 @@ name: release
 on:
   push:
     tags: ['v*']
-  # Builds the same matrix without publishing; push a tag to publish.
+  # Without input this only validates the build matrix. With a tag input it
+  # publishes that existing tag, which also provides a recovery path when a tag
+  # run cannot finish.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag to publish; empty means build-only validation
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -13,8 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TAG: ${{ github.ref_name }}
-  IS_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -37,12 +43,12 @@ jobs:
             asset: hc-windows-x86_64.exe
             bin: hc.exe
             strip: no
-          - os: macos-15
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: hc-macos-aarch64
             bin: hc
             strip: yes
-          - os: macos-15
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: hc-macos-x86_64
             bin: hc
@@ -52,6 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
@@ -62,7 +69,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
       - name: version matches tag
-        if: env.IS_RELEASE == 'true'
+        if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
         shell: bash
         run: |
           want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
@@ -90,7 +97,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
