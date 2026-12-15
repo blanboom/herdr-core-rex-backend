@@ -480,6 +480,32 @@ impl Rpc {
     }
 }
 
+/// Whether the bridge says Rex is local. Bridges before `rex_local` only
+/// report the endpoint: local sockets are safe to infer, while network
+/// endpoints stay conservative except for clear loopback names.
+fn status_rex_local(status: &Value) -> bool {
+    if let Some(local) = status["rex_local"].as_bool() {
+        return local;
+    }
+    let origin = status["endpoint"].as_str().unwrap_or_default();
+    if origin.starts_with("unix://") || origin.starts_with("npipe://") {
+        return true;
+    }
+    if !origin.starts_with("ws://") && !origin.starts_with("wss://") {
+        return false;
+    }
+    url::Url::parse(origin)
+        .ok()
+        .and_then(|url| {
+            url.host().map(|host| match host {
+                url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn validate(stream: ipc::Stream) -> Result<Rpc> {
     let mut rpc = Rpc {
         stream,
@@ -720,7 +746,7 @@ fn run_command(cli: &Cli) -> Result<i32> {
             println!("{}", env_script(args.shell, &values));
         }
         Cmd::Run(args) => {
-            let home_is_local = rpc.status["rex_local"].as_bool().unwrap_or(true);
+            let home_is_local = status_rex_local(&rpc.status);
             let cwd = if args.on.is_none() && home_is_local {
                 from_here(&args.cwd)
             } else {
@@ -1455,7 +1481,31 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTACH_RESET, find_detach};
+    use super::{ATTACH_RESET, find_detach, status_rex_local};
+    use serde_json::json;
+
+    #[test]
+    fn old_bridge_statuses_are_conservative_about_remote_endpoints() {
+        assert!(status_rex_local(&json!({"rex_local": true})));
+        assert!(!status_rex_local(&json!({"rex_local": false})));
+        assert!(status_rex_local(
+            &json!({"endpoint": "unix:///tmp/rex.sock"})
+        ));
+        assert!(status_rex_local(
+            &json!({"endpoint": "npipe:////./pipe/rex"})
+        ));
+        assert!(status_rex_local(
+            &json!({"endpoint": "ws://localhost:8080"})
+        ));
+        assert!(status_rex_local(
+            &json!({"endpoint": "ws://127.0.0.2:8080"})
+        ));
+        assert!(!status_rex_local(&json!({"endpoint": "ssh://example.com"})));
+        assert!(!status_rex_local(
+            &json!({"endpoint": "ws://192.0.2.10:8080"})
+        ));
+        assert!(!status_rex_local(&json!({})));
+    }
 
     #[test]
     fn attach_reset_leaves_alternate_screens_and_restores_defaults() {
