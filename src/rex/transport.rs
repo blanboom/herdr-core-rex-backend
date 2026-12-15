@@ -12,7 +12,10 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_typ
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -53,46 +56,64 @@ pub struct Endpoint {
     pub origin: String,
 }
 
-fn local_ips() -> &'static Vec<IpAddr> {
-    static LOCAL_IPS: OnceLock<Vec<IpAddr>> = OnceLock::new();
-    LOCAL_IPS.get_or_init(|| {
-        sysinfo::Networks::new_with_refreshed_list()
-            .map(|networks| {
-                networks
-                    .values()
-                    .flat_map(|network| network.ip_networks().iter().map(|ip| ip.addr))
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-}
-
 fn local_ip(ip: IpAddr) -> bool {
-    ip.is_loopback() || local_ips().contains(&ip)
+    if ip.is_loopback() {
+        return true;
+    }
+    let bind = match ip {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let Ok(socket) = UdpSocket::bind(bind) else {
+        return false;
+    };
+    // Connecting a UDP socket only asks the operating system for its route and
+    // source address; no packet is sent. A local destination uses itself as
+    // that source, while a remote destination uses the outward interface.
+    socket
+        .connect(SocketAddr::new(ip, 9))
+        .and_then(|()| socket.local_addr())
+        .is_ok_and(|local| local.ip() == ip)
 }
 
 fn local_domain(name: &str, port: u16) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
-    let key = format!("{}:{port}", name.to_ascii_lowercase());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((local, at)) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .copied()
-        && (local || at.elapsed() < Duration::from_secs(30))
-    {
-        return local;
-    }
     let deadline = Instant::now() + Duration::from_millis(150);
-    let local = resolve(name, port, deadline)
-        .map(|addresses| addresses.iter().any(|address| local_ip(address.ip())))
-        .unwrap_or(false);
-    cache
+    resolve(name, port, deadline)
+        .map(|addresses| {
+            // connect_tcp tries addresses in resolver order. Before a real
+            // connection exists, the first connectable-looking address is the
+            // best available prediction; once connected, note_tcp_locality
+            // records the address the OS actually chose.
+            addresses
+                .first()
+                .is_some_and(|address| local_ip(address.ip()))
+        })
+        .unwrap_or(false)
+}
+
+static TCP_LOCALITY: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+fn tcp_locality() -> &'static Mutex<HashMap<String, bool>> {
+    TCP_LOCALITY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_tcp_locality(origin: &str, tcp: &TcpStream) {
+    let local = match (tcp.local_addr(), tcp.peer_addr()) {
+        (Ok(local), Ok(peer)) => local.ip() == peer.ip(),
+        _ => false,
+    };
+    tcp_locality()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, (local, Instant::now()));
-    local
+        .insert(origin.to_owned(), local);
+}
+
+fn connected_tcp_locality(origin: &str) -> Option<bool> {
+    tcp_locality()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(origin)
+        .copied()
 }
 
 impl Endpoint {
@@ -102,6 +123,9 @@ impl Endpoint {
         }
         if !self.origin.starts_with("ws://") && !self.origin.starts_with("wss://") {
             return false;
+        }
+        if let Some(local) = connected_tcp_locality(&self.origin) {
+            return local;
         }
         Url::parse(&self.origin)
             .ok()
@@ -297,6 +321,7 @@ impl Endpoint {
             Host::Domain(name) => resolve(name, port, deadline)?,
         };
         let tcp = connect_tcp(addresses, deadline)?;
+        note_tcp_locality(&self.origin, &tcp);
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(remaining(deadline)?))?;
         tcp.set_write_timeout(Some(remaining(deadline)?))?;
@@ -1566,24 +1591,39 @@ pub(crate) mod tests {
 
     #[test]
     fn interface_websockets_count_as_local() {
-        let local = sysinfo::Networks::new_with_refreshed_list()
-            .ok()
-            .into_iter()
-            .flat_map(|networks| {
-                networks
-                    .values()
-                    .flat_map(|network| network.ip_networks().iter().map(|ip| ip.addr))
-                    .collect::<Vec<_>>()
+        let outward = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .and_then(|socket| {
+                socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80))?;
+                socket.local_addr()
             })
-            .find(|ip| !ip.is_loopback());
-        if let Some(ip) = local {
-            let origin = match ip {
-                IpAddr::V4(_) => format!("ws://{ip}:1234"),
-                IpAddr::V6(_) => format!("ws://[{ip}]:1234"),
-            };
+            .ok()
+            .map(|address| address.ip())
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+        if let Some(ip) = outward {
+            let origin = format!("ws://{ip}:1234");
             assert!(Endpoint::parse(&origin).unwrap().is_local(), "{origin}");
         }
         assert!(!Endpoint::parse("ws://8.8.8.8:1234").unwrap().is_local());
+    }
+
+    #[test]
+    fn connected_tcp_locality_overrides_name_prediction() {
+        let origin = "ws://connected-override.invalid:1234";
+        let endpoint = Endpoint::parse(origin).unwrap();
+        tcp_locality()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(origin.to_owned(), true);
+        assert!(endpoint.is_local());
+        tcp_locality()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(origin.to_owned(), false);
+        assert!(!endpoint.is_local());
+        tcp_locality()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(origin);
     }
 
     #[test]
