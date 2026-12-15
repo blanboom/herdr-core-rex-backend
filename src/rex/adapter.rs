@@ -1215,30 +1215,39 @@ impl Inner {
         listed: &[Value],
         hints: &HashMap<String, String>,
     ) {
-        for b in listed {
-            let Some(block) = b["block_id"].as_str() else {
-                continue;
-            };
-            if b["creator_name"].as_str().is_some_and(|c| c != TERMINAL) {
-                continue;
-            }
-            s.sessions.insert(block.to_owned(), session.to_owned());
-            if s.terminals.contains_key(block) {
-                continue;
-            }
-            let address = Self::bind_terminal_address(s, block, hints);
-            // Rex's display label is not herdr-core's unique optional `name`;
-            // the bridge's saved metadata is.
-            let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
-            if let Some(meta) = s.terminal_meta.get(&address).cloned() {
-                for key in Self::RECORD_META_KEYS {
-                    if let Some(value) = meta.get(key) {
-                        record[key] = value.clone();
+        // Recovery is two-pass: terminals carrying their original HC_TERMINAL_ID
+        // reclaim those ids before unhinted terminals allocate new ones. Rex does
+        // not promise that list order is creation order, so a single pass could
+        // hand a live terminal's id to an unrelated unhinted block after state loss.
+        for hinted_pass in [true, false] {
+            for b in listed {
+                let Some(block) = b["block_id"].as_str() else {
+                    continue;
+                };
+                if b["creator_name"].as_str().is_some_and(|c| c != TERMINAL) {
+                    continue;
+                }
+                if hints.contains_key(block) != hinted_pass {
+                    continue;
+                }
+                s.sessions.insert(block.to_owned(), session.to_owned());
+                if s.terminals.contains_key(block) {
+                    continue;
+                }
+                let address = Self::bind_terminal_address(s, block, hints);
+                // Rex's display label is not herdr-core's unique optional `name`;
+                // the bridge's saved metadata is.
+                let mut record = Self::fresh_record(&address, &Value::Null, Map::new(), &[], "");
+                if let Some(meta) = s.terminal_meta.get(&address).cloned() {
+                    for key in Self::RECORD_META_KEYS {
+                        if let Some(value) = meta.get(key) {
+                            record[key] = value.clone();
+                        }
                     }
                 }
+                s.terminals.insert(block.to_owned(), record.clone());
+                Self::emit_terminal(s, "created", &address, record);
             }
-            s.terminals.insert(block.to_owned(), record.clone());
-            Self::emit_terminal(s, "created", &address, record);
         }
     }
 
@@ -3773,6 +3782,19 @@ mod tests {
             assert_eq!(parse_terminal_id(address), Some(n));
         }
         assert!(terminal_id_shaped("t9zzzzzzzzzz"));
+    }
+
+    #[test]
+    fn hinted_terminal_ids_are_recovered_before_unhinted_allocation() {
+        let mut state = State::default();
+        let listed = vec![
+            json!({ "block_id": "block:unhinted" }),
+            json!({ "block_id": "block:hinted" }),
+        ];
+        let hints = HashMap::from([("block:hinted".to_owned(), "t7".to_owned())]);
+        Inner::sync_blocks(&mut state, "session:test", &listed, &hints);
+        assert_eq!(state.aliases.to_herdr["block:hinted"], "t7");
+        assert_ne!(state.aliases.to_herdr["block:unhinted"], "t7");
     }
 
     #[test]
