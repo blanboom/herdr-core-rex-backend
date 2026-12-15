@@ -8,7 +8,9 @@ use std::process::Command;
 fn zig_target(target: &str) -> &'static str {
     match target {
         "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
+        "x86_64-unknown-linux-musl" => "x86_64-linux-musl",
         "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
+        "aarch64-unknown-linux-musl" => "aarch64-linux-musl",
         "x86_64-apple-darwin" => "x86_64-macos",
         "aarch64-apple-darwin" => "aarch64-macos",
         "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
@@ -80,11 +82,16 @@ fn main() {
     // libclang without a full clang install lacks its builtin headers; Zig ships the same ones.
     let zig_env = Command::new(&zig).arg("env").output().expect("zig env");
     let zig_env = String::from_utf8_lossy(&zig_env.stdout);
-    let zig_lib = zig_env
+    let zig_exe = zig_env
         .lines()
-        .find_map(|l| l.trim().strip_prefix(".lib_dir = \""))
+        .find_map(|l| l.trim().strip_prefix(".zig_exe = \""))
         .and_then(|l| l.strip_suffix("\","))
-        .expect("zig env has no lib_dir");
+        .expect("zig env has no zig_exe");
+    let zig_lib = PathBuf::from(zig_exe)
+        .parent()
+        .expect("zig executable has no parent")
+        .join("lib");
+    let zig_lib = zig_lib.display();
 
     let target = std::env::var("TARGET").unwrap();
     let include = src.join("include");
@@ -108,6 +115,18 @@ fn main() {
                 .clang_arg(format!("-isystem{zig_lib}/include"))
                 .clang_arg(format!("-isystem{zig_lib}/libc/include/any-darwin-any"));
         }
+    } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        // Linux distributions do not install musl headers for bindgen's clang.
+        // Zig carries the exact target-independent and architecture-specific set.
+        let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("x86_64") => "x86_64",
+            Ok("aarch64") => "aarch64",
+            other => panic!("ghostty-sys: no musl headers for {other:?}"),
+        };
+        builder = builder
+            .clang_arg(format!("-isystem{zig_lib}/include"))
+            .clang_arg(format!("-isystem{zig_lib}/libc/include/generic-musl"))
+            .clang_arg(format!("-isystem{zig_lib}/libc/include/{arch}-linux-musl"));
     } else if Command::new("clang").arg("--version").output().is_err() {
         // With a clang installed, bindgen asks it for its own builtin headers,
         // which match its libclang; Zig's newer ones break older ones (Ubuntu

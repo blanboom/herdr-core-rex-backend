@@ -1,17 +1,20 @@
 name: release
 on:
-  pull_request:
   push:
     tags: ['v*']
+  # Builds the same matrix without publishing; push a tag to publish.
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing v* tag to release
-        required: true
-        type: string
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+  IS_RELEASE: ${{ github.ref_type == 'tag' }}
 
 jobs:
   build:
@@ -20,8 +23,13 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             asset: hc-linux-x86_64
+            bin: hc
+            strip: yes
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: hc-linux-aarch64
             bin: hc
             strip: yes
           - os: windows-latest
@@ -44,7 +52,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
-          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
@@ -54,22 +61,36 @@ jobs:
           version: 0.17.0
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
-      - run: cargo build --release --locked --target ${{ matrix.target }} --bin hc
+      - name: version matches tag
+        if: env.IS_RELEASE == 'true'
+        shell: bash
+        run: |
+          want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$want" = "$TAG" ] || { echo "tag $TAG but Cargo.toml says $want"; exit 1; }
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin hc
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+          CC_aarch64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
       - name: package
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
           if [ "${{ matrix.strip }}" = yes ]; then strip "dist/${{ matrix.asset }}"; fi
+          if [ "${{ runner.os }}" = Linux ]; then
+            file "dist/${{ matrix.asset }}" | grep -q 'static' || { file "dist/${{ matrix.asset }}"; echo 'Linux release is not static'; exit 1; }
+          fi
           ls -lh "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
+          retention-days: 7
 
   publish:
-    if: github.event_name != 'pull_request'
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -84,7 +105,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          chmod +x hc-linux-x86_64 hc-macos-*
+          chmod +x hc-linux-* hc-macos-*
           sha256sum hc-* > SHA256SUMS
           cat SHA256SUMS
       - name: create release
@@ -92,5 +113,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: gh release create "$TAG" dist/* --title "herdr-core Rex backend $TAG" --generate-notes --verify-tag
