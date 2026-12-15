@@ -23,7 +23,33 @@ env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - id: commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '') }}
+        run: |
+          if [ "$PUBLISH" != true ]; then
+            echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          encoded=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$encoded")
+          sha=$(jq -r '.object.sha' <<<"$ref")
+          type=$(jq -r '.object.type' <<<"$ref")
+          if [ "$type" = tag ]; then
+            sha=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq '.object.sha')
+          fi
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: resolve
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +84,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ needs.resolve.outputs.commit }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
@@ -98,7 +124,7 @@ jobs:
 
   publish:
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -115,6 +141,21 @@ jobs:
           chmod +x hc-linux-* hc-macos-*
           sha256sum hc-* > SHA256SUMS
           cat SHA256SUMS
+      - name: verify tag has not moved
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED: ${{ needs.resolve.outputs.commit }}
+        run: |
+          encoded=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$encoded")
+          actual=$(jq -r '.object.sha' <<<"$ref")
+          type=$(jq -r '.object.type' <<<"$ref")
+          if [ "$type" = tag ]; then
+            actual=$(gh api "repos/$GH_REPO/git/tags/$actual" --jq '.object.sha')
+          fi
+          [ "$actual" = "$EXPECTED" ] || { echo "tag $TAG moved from $EXPECTED to $actual during the build"; exit 1; }
       - name: create release
         shell: bash
         env:
