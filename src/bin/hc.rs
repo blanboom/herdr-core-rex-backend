@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -538,6 +538,27 @@ fn connect() -> Result<Rpc> {
     validate(connect_stream()?)
 }
 
+/// `hc env` runs in shell startup files. Unlike ordinary commands it must not
+/// start a bridge whose Rex endpoint may be wrong, and it must finish quickly
+/// even when no bridge is running yet; a later shell can resolve once the
+/// configured service is up.
+fn connect_existing() -> Result<Rpc> {
+    let paths = hc_paths::from_env()?;
+    let deadline = Instant::now() + Duration::from_millis(750);
+    loop {
+        match ipc::connect(&paths.socket) {
+            Ok(stream) => return validate(stream),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(error).context(format!(
+                    "the Rex-backed hc service is not serving {}",
+                    paths.socket.display()
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
 fn print_result(value: &Value, human: String, json_out: bool) {
     if json_out {
         println!("{}", serde_json::to_string(value).unwrap_or_default());
@@ -659,7 +680,11 @@ fn run_command(cli: &Cli) -> Result<i32> {
     }
 
     let json_out = cli.json || !std::io::stdout().is_terminal();
-    let mut rpc = connect()?;
+    let mut rpc = if matches!(cmd, Cmd::Env(_)) {
+        connect_existing()?
+    } else {
+        connect()?
+    };
     match cmd {
         Cmd::ServeRex => unreachable!(),
         Cmd::ShellInit { .. } => unreachable!(),
