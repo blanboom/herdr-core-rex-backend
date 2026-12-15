@@ -53,6 +53,48 @@ pub struct Endpoint {
     pub origin: String,
 }
 
+fn local_ips() -> &'static Vec<IpAddr> {
+    static LOCAL_IPS: OnceLock<Vec<IpAddr>> = OnceLock::new();
+    LOCAL_IPS.get_or_init(|| {
+        sysinfo::Networks::new_with_refreshed_list()
+            .map(|networks| {
+                networks
+                    .values()
+                    .flat_map(|network| network.ip_networks().iter().map(|ip| ip.addr))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn local_ip(ip: IpAddr) -> bool {
+    ip.is_loopback() || local_ips().contains(&ip)
+}
+
+fn local_domain(name: &str, port: u16) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    let key = format!("{}:{port}", name.to_ascii_lowercase());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((local, at)) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied()
+        && (local || at.elapsed() < Duration::from_secs(30))
+    {
+        return local;
+    }
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let local = resolve(name, port, deadline)
+        .map(|addresses| addresses.iter().any(|address| local_ip(address.ip())))
+        .unwrap_or(false);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (local, Instant::now()));
+    local
+}
+
 impl Endpoint {
     pub fn is_local(&self) -> bool {
         if self.origin.starts_with("unix://") || self.origin.starts_with("npipe://") {
@@ -64,10 +106,13 @@ impl Endpoint {
         Url::parse(&self.origin)
             .ok()
             .and_then(|url| {
+                let port = url.port_or_known_default()?;
                 url.host().map(|host| match host {
-                    Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-                    Host::Ipv4(ip) => ip.is_loopback(),
-                    Host::Ipv6(ip) => ip.is_loopback(),
+                    Host::Domain(domain) => {
+                        domain.eq_ignore_ascii_case("localhost") || local_domain(domain, port)
+                    }
+                    Host::Ipv4(ip) => local_ip(IpAddr::V4(ip)),
+                    Host::Ipv6(ip) => local_ip(IpAddr::V6(ip)),
                 })
             })
             .unwrap_or(false)
@@ -1517,6 +1562,28 @@ pub(crate) mod tests {
                 "{origin}"
             );
         }
+    }
+
+    #[test]
+    fn interface_websockets_count_as_local() {
+        let local = sysinfo::Networks::new_with_refreshed_list()
+            .ok()
+            .into_iter()
+            .flat_map(|networks| {
+                networks
+                    .values()
+                    .flat_map(|network| network.ip_networks().iter().map(|ip| ip.addr))
+                    .collect::<Vec<_>>()
+            })
+            .find(|ip| !ip.is_loopback());
+        if let Some(ip) = local {
+            let origin = match ip {
+                IpAddr::V4(_) => format!("ws://{ip}:1234"),
+                IpAddr::V6(_) => format!("ws://[{ip}]:1234"),
+            };
+            assert!(Endpoint::parse(&origin).unwrap().is_local(), "{origin}");
+        }
+        assert!(!Endpoint::parse("ws://8.8.8.8:1234").unwrap().is_local());
     }
 
     #[test]
