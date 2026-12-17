@@ -128,6 +128,12 @@ class SmokeTest(unittest.TestCase):
                 if result.returncode:
                     raise AssertionError(f"hc {args}: rc={result.returncode} {result.stdout.decode()} {result.stderr.decode()}")
                 return json.loads(result.stdout)
+            def rex_json(*args):
+                result = subprocess.run(["rex", "--autostart=false", "-S", endpoint, *args], env=env,
+                                        capture_output=True, timeout=15)
+                if result.returncode:
+                    raise AssertionError(f"rex {args}: rc={result.returncode} {result.stdout.decode()} {result.stderr.decode()}")
+                return json.loads(result.stdout)
             try:
                 waiting = subprocess.Popen(
                     [str(HC), "--json", "server", "status"],
@@ -151,7 +157,9 @@ class SmokeTest(unittest.TestCase):
                     ["rex", "--autostart=false", "-S", endpoint, "new", "native", "--json", "--", "bash"],
                     env=env, capture_output=True, timeout=10)
                 self.assertEqual(native_out.returncode, 0, native_out.stderr.decode())
-                native_block = json.loads(native_out.stdout)["initial_windows"][0]["block_ids"][0]
+                native_created = json.loads(native_out.stdout)
+                native_session = native_created["session_id"]
+                native_block = native_created["initial_windows"][0]["block_ids"][0]
                 native_listed = eventually(lambda: next((t for t in hc_json("ls")["terminals"] if t["name"] is None), None))
                 self.assertEqual(native_listed["state"], "live")
                 self.assertRegex(native_listed["address"], r"^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$")
@@ -176,6 +184,23 @@ class SmokeTest(unittest.TestCase):
                 self.assertIn("--session", zsh_hook.stdout.decode())
                 self.assertIn("--socket", zsh_hook.stdout.decode())
                 self.assertIn("HC_TERMINAL_ID", zsh_hook.stdout.decode())
+                # Even before Rex has published a just-created block, its
+                # authoritative REX_BLOCK gets a permanent hc address. A repeat
+                # lookup must reuse that allocation rather than fail or renumber.
+                raced_block = "block:01a281ae-0000-7000-8000-000000000000"
+                preallocated = []
+                for _ in range(2):
+                    early = subprocess.run(
+                        [str(HC), "env", "--rex-block", raced_block], env=env,
+                        capture_output=True, timeout=10)
+                    self.assertEqual(early.returncode, 0, early.stderr.decode())
+                    values = dict(
+                        line.removeprefix("export ").split("=", 1)
+                        for line in early.stdout.decode().splitlines()
+                    )
+                    preallocated.append(values["HC_TERMINAL_ID"].rstrip(";").strip("'"))
+                self.assertEqual(preallocated[0], preallocated[1])
+                self.assertRegex(preallocated[0], r"^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$")
                 env_command = "hc env --shell sh --session {} --socket {}".format(
                     shlex.quote(env["HC_SESSION"]), shlex.quote(env["HC_SOCKET"]))
                 hc_json("send", native_address,
@@ -223,6 +248,60 @@ class SmokeTest(unittest.TestCase):
                     rm_events.stderr.close()
 
                 interactive_run = hc_json("run", "--bg", "--name", "interactive", "bash")
+
+                # A background terminal whose herdr.space no longer exists gets
+                # its own visible Rex session/window, not a detached block in
+                # whichever unrelated session happens to be first.
+                hc_json("run", "--bg", "--name", "visible-space",
+                        "--label", "herdr.space=missing-space", "bash")
+                hc_json("run", "--bg", "--name", "visible-space-peer",
+                        "--label", "herdr.space=missing-space", "bash")
+                visible_window = eventually(lambda: (
+                    lambda t: t["labels"].get("herdr.tab") or None
+                )(hc_json("get", "visible-space")))
+                peer_window = eventually(lambda: (
+                    lambda t: t["labels"].get("herdr.tab") or None
+                )(hc_json("get", "visible-space-peer")))
+                def window_owner(window):
+                    owners = []
+                    for session in rex_json("api", "call", "session.list")["sessions"]:
+                        sid = session["session_id"]
+                        view = rex_json("api", "call", "-s", sid, "session.view")
+                        if any(w["window_id"] == window for w in view["windows"]):
+                            owners.append(sid)
+                    return owners
+                owners = eventually(lambda: window_owner(visible_window))
+                peer_owners = eventually(lambda: window_owner(peer_window))
+                self.assertEqual(len(owners), 1)
+                self.assertEqual(owners, peer_owners)
+                self.assertNotEqual(owners[0], native_session)
+
+                killed = subprocess.run(
+                    ["rex", "--autostart=false", "-S", endpoint, "session", "kill", owners[0]],
+                    env=env, capture_output=True, timeout=10)
+                self.assertEqual(killed.returncode, 0, killed.stderr.decode())
+                def absent_or_finished(name):
+                    result = hc("--json", "get", name, check=False)
+                    if result.returncode:
+                        text = (result.stdout + result.stderr).decode()
+                        if "no terminal" in text or "not_found" in text:
+                            return "removed"
+                        raise AssertionError(text)
+                    record = json.loads(result.stdout)
+                    return record if record["state"] == "finished" else None
+                def both_absent_or_finished():
+                    first = absent_or_finished("visible-space")
+                    second = absent_or_finished("visible-space-peer")
+                    return (first, second) if first and second else None
+                outcomes = eventually(both_absent_or_finished)
+                for outcome in outcomes:
+                    if outcome != "removed":
+                        self.assertIsNotNone(outcome["finished_ms"])
+                self.assertFalse(any(
+                    t["name"] in ("visible-space", "visible-space-peer")
+                    for t in hc_json("ls")["terminals"]
+                ))
+
                 mouse_script = "import os,sys,tty;tty.setraw(0);sys.stdout.write('ready\\n');sys.stdout.flush();d=b'';" \
                     + "exec(\"while len(d)<20:\\n d+=os.read(0,20-len(d))\");" \
                     + "sys.stdout.write('mouse:'+d.hex()+'\\n');sys.stdout.flush()"

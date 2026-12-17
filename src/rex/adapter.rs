@@ -159,11 +159,27 @@ fn translate(method: &str, e: &anyhow::Error) -> anyhow::Error {
     rpc(kind, format!("{method}: {e:#}"))
 }
 
+fn rex_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RexError>()
+        .is_some_and(|r| matches!(r.code.as_str(), "not_found" | "session_not_found"))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// A short session label for a fallback session created from a terminal's cwd.
+fn cwd_label(cwd: &str) -> String {
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if base.is_empty() {
+        cwd.to_owned()
+    } else {
+        base.to_owned()
+    }
 }
 
 /// The bounded tail a foreground run returns, in stock hc's shape.
@@ -293,6 +309,9 @@ fn check_terminal_name(name: &str) -> Result<()> {
 struct PendingRun {
     spec: Pending,
     labels: Map<String, Value>,
+    /// A background terminal a person can return to. Synchronous command runs
+    /// stay detached so quick commands don't litter Rex with empty windows.
+    visible: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -499,7 +518,7 @@ fn openrpc() -> Value {
     if let Some(methods) = schema["methods"].as_array_mut() {
         methods.push(json!({
             "name": "rex.resolve_terminal",
-            "description": "Rex-backed extension used by `hc env`: resolve a live Rex block id to the bridge's permanent stock-shaped herdr-core terminal address, allocating and persisting it when needed.",
+            "description": "Rex-backed extension used by `hc env`: resolve a valid Rex block id to the bridge's permanent stock-shaped herdr-core terminal address, preallocating and persisting it even before Rex publishes a just-created block.",
             "paramStructure": "by-name",
             "params": [{
                 "name": "block",
@@ -823,10 +842,16 @@ impl Inner {
 
     /// A terminal block method (`com.superlogical.terminal.<name>`).
     fn terminal(&self, session: &str, block: &str, name: &str, args: Value) -> Result<Value> {
-        self.call(
+        let result = self.call(
             &format!("{TERMINAL}.{name}"),
             json!({ "session_id": session, "block_id": block, "args": args }),
-        )
+        );
+        if let Err(e) = &result
+            && rex_not_found(e)
+        {
+            self.terminal_lost(block, "block_lost");
+        }
+        result
     }
 
     fn attach_session(&self, session: &str) {
@@ -882,8 +907,19 @@ impl Inner {
                 s.views.insert(session, view);
             }
         }
+        for session in &gone {
+            s.views.remove(session);
+        }
         for session in gone {
-            s.views.remove(&session);
+            let orphaned: Vec<String> = s
+                .sessions
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == session)
+                .map(|(block, _)| block.clone())
+                .collect();
+            for block in orphaned {
+                Self::mark_terminal_lost(&mut s, &block, "session_lost");
+            }
         }
         for (session, listed) in blocks {
             Self::sync_blocks(&mut s, &session, &listed, &hints);
@@ -1253,6 +1289,19 @@ impl Inner {
                 Self::emit_terminal(s, "created", &address, record);
             }
         }
+        let present: HashSet<&str> = listed
+            .iter()
+            .filter_map(|b| b["block_id"].as_str())
+            .collect();
+        let missing: Vec<String> = s
+            .sessions
+            .iter()
+            .filter(|(block, owner)| owner.as_str() == session && !present.contains(block.as_str()))
+            .map(|(block, _)| block.clone())
+            .collect();
+        for block in missing {
+            Self::mark_terminal_lost(s, &block, "block_lost");
+        }
     }
 
     /// Keeps each terminal's `herdr.space`/`herdr.tab` labels where its block is,
@@ -1461,6 +1510,56 @@ impl Inner {
         t["records"] = json!({});
         t["status_ms"] = now_ms().into();
         true
+    }
+
+    /// Rex says a block or its whole session is gone. Herdr must stop offering
+    /// it as a live terminal even when Rex never sent a block_closed event.
+    /// Returns whether the state changed.
+    fn mark_terminal_lost(s: &mut State, block: &str, reason: &str) -> bool {
+        let had_session = s.sessions.remove(block).is_some();
+        let Some(t) = s.terminals.get_mut(block) else {
+            return had_session;
+        };
+        if t["state"].as_str() != Some("live") {
+            return had_session;
+        }
+        let finished_ms = now_ms();
+        if t["status"]["state"].as_str() == Some("working") {
+            t["turn"] = (t["turn"].as_u64().unwrap_or(0) + 1).into();
+        }
+        t["status"] = Value::Null;
+        t["records"] = json!({});
+        t["status_ms"] = finished_ms.into();
+        t["pid"] = Value::Null;
+        t["foreground"] = Value::Null;
+        t["reason"] = reason.into();
+        t["exit_code"] = Value::Null;
+        t["signal"] = Value::Null;
+        t["finished_ms"] = finished_ms.into();
+        t["state"] = "finished".into();
+        let address = Self::address(s, block);
+        Self::emit_status(s, block);
+        Self::emit_terminal(
+            s,
+            "finished",
+            &address,
+            json!({
+                "reason": reason,
+                "exit_code": null,
+                "signal": null,
+                "finished_ms": finished_ms,
+            }),
+        );
+        true
+    }
+
+    fn terminal_lost(&self, block: &str, reason: &str) {
+        let mut s = self.lock();
+        if Self::mark_terminal_lost(&mut s, block, reason) {
+            self.save(&s);
+            drop(s);
+            self.placed.notify_all();
+        }
     }
 
     fn emit_status(s: &mut State, block: &str) {
@@ -1850,7 +1949,9 @@ impl Inner {
                 .ok_or_else(|| rpc("not_found", "terminal has no session"))?;
             return Ok((session, block));
         }
-        // Not in any tab: a detached block in its space's session.
+        // Not in any tab: place background terminals in a visible Rex window.
+        // Synchronous command runs still use a detached block so their short
+        // lives don't litter the GUI with empty windows.
         let run = s
             .pending
             .get(address)
@@ -1859,46 +1960,159 @@ impl Inner {
             .labels
             .get("herdr.space")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        let session = Some(s.aliases.rex(space).to_owned())
-            .filter(|id| s.views.contains_key(id))
-            .or_else(|| {
-                // Children belong beside the terminal that launched them when
-                // no layout has claimed a space for them yet.
-                let parent = s.terminals.get(address)?["parent"].as_str()?;
-                if parent.contains('/') {
-                    return None;
-                }
-                let key = Self::terminal_key(&s, parent)?;
-                s.sessions.get(&key).cloned()
-            })
-            .or_else(|| s.order.first().cloned());
+            .unwrap_or_default()
+            .to_owned();
+        let tab = run
+            .labels
+            .get("herdr.tab")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let visible = run.visible;
         let spec = run.spec.clone();
+        let explicit_space = !space.is_empty();
+        let mapped_space = s.aliases.rex(&space).to_owned();
+        let session = if explicit_space {
+            s.order.contains(&mapped_space).then_some(mapped_space)
+        } else {
+            // Children belong beside the terminal that launched them when no
+            // layout has claimed a space for them yet.
+            s.terminals
+                .get(address)
+                .and_then(|terminal| terminal["parent"].as_str())
+                .filter(|parent| !parent.contains('/'))
+                .and_then(|parent| Self::terminal_key(&s, parent))
+                .and_then(|key| s.sessions.get(&key).cloned())
+                .or_else(|| s.order.first().cloned())
+        };
         let env_address = Self::qualified(&s, address);
         drop(s);
-        let session = if let Some(session) = session {
-            session
+
+        let options = Self::terminal_env(spec.options, &env_address, self.control.is_local());
+        let layout = json!({
+            "block": {
+                "flavor": SHELL,
+                "options": options,
+                "label": spec.label.clone(),
+            }
+        });
+        let created_session = session.is_none();
+        let (session, window, block) = if let Some(session) = session {
+            if visible {
+                let made = self
+                    .call(
+                        "session.new_window",
+                        json!({
+                            "session_id": session,
+                            "layout": layout,
+                            "window_label": spec.label.clone(),
+                            "focus": false,
+                        }),
+                    )
+                    .map_err(|e| translate("session.new_window", &e))?;
+                let window = made["window_id"].as_str().unwrap_or_default().to_owned();
+                let block = made["block_ids"]
+                    .as_array()
+                    .and_then(|ids| ids.first())
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("session.new_window returned no block id"))?
+                    .to_owned();
+                (session, window, block)
+            } else {
+                let made = self
+                    .call(
+                        "session.new_block",
+                        json!({
+                            "session_id": session,
+                            "flavor": SHELL,
+                            "options": layout["block"]["options"].clone(),
+                            "label": spec.label.clone(),
+                        }),
+                    )
+                    .map_err(|e| translate("session.new_block", &e))?;
+                let block = made["block_id"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("session.new_block returned no id"))?
+                    .to_owned();
+                (session, String::new(), block)
+            }
         } else {
+            // An explicit herdr.space whose Rex session no longer exists is a
+            // request for a fresh independent session, never for whatever
+            // unrelated session happens to be first.
+            let mut payload = json!({});
+            let label = cwd_label(
+                layout["block"]["options"]["cwd"]
+                    .as_str()
+                    .unwrap_or_default(),
+            );
+            if !label.is_empty() {
+                payload["label"] = label.into();
+            }
+            if visible {
+                payload["initial_windows"] = json!([{
+                    "layout": layout,
+                    "window_label": spec.label.clone(),
+                }]);
+            }
             let created = self
-                .call("session.create", json!({}))
+                .call("session.create", payload)
                 .map_err(|e| translate("session.create", &e))?;
-            let id = created["session_id"]
+            let session = created["session_id"]
                 .as_str()
                 .ok_or_else(|| anyhow!("session.create returned no id"))?
                 .to_owned();
-            self.attach_session(&id);
-            id
+            self.attach_session(&session);
+            if visible {
+                let first = created["initial_windows"]
+                    .as_array()
+                    .and_then(|windows| windows.first())
+                    .cloned()
+                    .ok_or_else(|| anyhow!("session.create returned no window"))?;
+                let window = first["window_id"].as_str().unwrap_or_default().to_owned();
+                let block = first["block_ids"]
+                    .as_array()
+                    .and_then(|ids| ids.first())
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("session.create returned no block id"))?
+                    .to_owned();
+                (session, window, block)
+            } else {
+                let made = self
+                    .call(
+                        "session.new_block",
+                        json!({
+                            "session_id": session,
+                            "flavor": SHELL,
+                            "options": layout["block"]["options"].clone(),
+                            "label": spec.label.clone(),
+                        }),
+                    )
+                    .map_err(|e| translate("session.new_block", &e))?;
+                let block = made["block_id"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("session.new_block returned no id"))?
+                    .to_owned();
+                (session, String::new(), block)
+            }
         };
-        let options = Self::terminal_env(spec.options, &env_address, self.control.is_local());
-        let made = self
-            .call("session.new_block", json!({ "session_id": session, "flavor": SHELL, "options": options, "label": spec.label }))
-            .map_err(|e| translate("session.new_block", &e))?;
-        let block = made["block_id"]
-            .as_str()
-            .ok_or_else(|| anyhow!("session.new_block returned no id"))?
-            .to_owned();
+        {
+            let mut s = self.lock();
+            if explicit_space {
+                s.aliases.bind(&space, &session);
+            }
+            if visible && !tab.is_empty() && !window.is_empty() {
+                s.aliases.bind(&tab, &window);
+            }
+            self.save(&s);
+        }
         if !self.bound(&session, address, &block) {
             return Err(rpc("not_found", format!("no terminal {address}")));
+        }
+        // Publish the new session in our own views before releasing the
+        // placement lock; concurrent terminals in the same space must reuse it.
+        if created_session {
+            self.refresh_all();
         }
         Ok((session, block))
     }
@@ -2013,6 +2227,14 @@ impl Inner {
         }
         let label = explicit_name.unwrap_or(&program_label).to_owned();
         let labels = p["labels"].as_object().cloned().unwrap_or_default();
+        let rm = p["rm"].as_bool().unwrap_or(false);
+        let keep = p["keep"].as_bool().unwrap_or(false);
+        let synchronous = p["wait"].as_bool().unwrap_or(false);
+        let visible = !rm
+            && (!synchronous
+                || keep
+                || labels.contains_key("herdr.space")
+                || labels.contains_key("herdr.tab"));
         let mut s = self.lock();
         if let Some(name) = explicit_name
             && s.terminals
@@ -2036,8 +2258,8 @@ impl Inner {
             &effective_argv,
             &cwd,
         );
-        record["keep"] = p["keep"].as_bool().unwrap_or(false).into();
-        record["rm"] = p["rm"].as_bool().unwrap_or(false).into();
+        record["keep"] = keep.into();
+        record["rm"] = rm.into();
         record["notify"] = (!p["no_notify"].as_bool().unwrap_or(false)).into();
         if p["no_parent"] != true {
             let explicit = p["parent"].as_str().filter(|parent| !parent.is_empty());
@@ -2081,6 +2303,7 @@ impl Inner {
             PendingRun {
                 spec: Pending { options, label },
                 labels,
+                visible,
             },
         );
         Self::emit_terminal(&mut s, "created", &address, record.clone());
@@ -2180,12 +2403,14 @@ impl Inner {
     /// id allocation and persistence.
     fn resolve_rex_block(&self, block: &str) -> Result<Value> {
         let suffix = block.strip_prefix("block:").unwrap_or_default();
-        if suffix.len() < 4
-            || suffix.len() > 128
-            || !suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
+        let uuid_shape = {
+            let parts: Vec<&str> = suffix.split('-').collect();
+            parts.len() == 5
+                && parts.iter().zip([8, 4, 4, 4, 12]).all(|(part, len)| {
+                    part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        };
+        if !uuid_shape {
             return Err(rpc("invalid_params", "bad Rex block id"));
         }
         if let Some((session, listed)) = self.find_block(block)? {
@@ -2198,7 +2423,13 @@ impl Inner {
             let address = Self::address(&s, block);
             return Ok(json!({ "address": address, "rex_block": block, "rex_session": session }));
         }
-        Err(rpc("not_found", format!("no Rex terminal {block}")))
+        // A shell starts before Rex's session.create transaction has published
+        // its block. REX_BLOCK is still authoritative, so allocate its permanent
+        // id now; the later block_created/listing path reuses this same alias.
+        let mut s = self.lock();
+        let address = Self::bind_terminal_address(&mut s, block, &HashMap::new());
+        self.save(&s);
+        Ok(json!({ "address": address, "rex_block": block, "rex_session": "" }))
     }
 
     fn spawn_failed(&self, address: &str) {
@@ -3950,6 +4181,35 @@ mod tests {
         Inner::sync_blocks(&mut state, "session:test", &listed, &hints);
         assert_eq!(state.aliases.to_herdr["block:hinted"], "t7");
         assert_ne!(state.aliases.to_herdr["block:unhinted"], "t7");
+    }
+
+    #[test]
+    fn preallocated_terminal_ids_are_reused_when_the_block_appears() {
+        let mut state = State::default();
+        let preallocated = Inner::bind_terminal_address(&mut state, "block:raced", &HashMap::new());
+        let listed = vec![json!({ "block_id": "block:raced" })];
+        Inner::sync_blocks(&mut state, "session:test", &listed, &HashMap::new());
+        assert_eq!(state.aliases.to_herdr["block:raced"], preallocated);
+        assert_eq!(
+            state.terminals["block:raced"]["address"],
+            json!(preallocated)
+        );
+    }
+
+    #[test]
+    fn blocks_missing_from_a_session_leave_the_live_registry() {
+        let mut state = State::default();
+        let block = "block:gone".to_owned();
+        state.sessions.insert(block.clone(), "session:test".into());
+        state.aliases.bind("t3", &block);
+        state.terminals.insert(
+            block.clone(),
+            Inner::fresh_record("t3", &Value::Null, Map::new(), &[], ""),
+        );
+        Inner::sync_blocks(&mut state, "session:test", &[], &HashMap::new());
+        assert_eq!(state.terminals[&block]["state"], json!("finished"));
+        assert_eq!(state.terminals[&block]["reason"], json!("block_lost"));
+        assert!(!state.sessions.contains_key(&block));
     }
 
     #[test]
