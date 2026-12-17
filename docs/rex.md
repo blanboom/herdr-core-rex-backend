@@ -23,6 +23,15 @@ and Herdr's own ids for things it created) lives in
 screen, as with herdr-core; focusing a pane also focuses its block in Rex
 and claims its size, as Rex.app does.
 
+A background `hc run` that no layout document claims is still a terminal a
+person can return to, so the fallback creates it in a visible Rex window. A
+synchronous command run stays detached so short commands do not leave empty
+windows behind. When a requested `herdr.space` no longer exists in Rex, the
+fallback creates a new independent session labelled from the terminal's cwd
+rather than placing the terminal in an unrelated first session. If Rex later
+loses a session or answers `not_found` for a terminal block, the bridge moves
+that terminal out of the live registry instead of polling it forever.
+
 
 ## Bridge boundaries
 

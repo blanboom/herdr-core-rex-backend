@@ -143,11 +143,14 @@ fi
 This is not agent-specific: it gives every Rex-native shell the same standard
 `HC_TERMINAL_*` contract as stock herdr-core. The hook only fills a missing
 `HC_TERMINAL_ID`, so it does not replace the launch session/socket of terminals
-already created through `hc run`. Terminals that were already
-running before the hook was installed cannot be rewritten by the OS; new or
-restarted terminals get the variables. Commands started with Rex's `--shell=none`
-never run shell startup files, so Rex itself would need a default-environment
-feature before those direct commands can receive the hook contract.
+already created through `hc run`. Resolving a valid `REX_BLOCK` allocates and
+persists its `t...` address even while Rex is still committing the surrounding
+`session.create`, so a fast shell startup cannot lose its identity to that race.
+Terminals that were already running before the hook was installed cannot be
+rewritten by the OS; new or restarted terminals get the variables. Commands
+started with Rex's `--shell=none` never run shell startup files, so Rex itself
+would need a default-environment feature before those direct commands can
+receive the hook contract.
 
 ## herdr-app integration
 
